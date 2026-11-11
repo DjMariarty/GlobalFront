@@ -177,6 +177,10 @@ namespace GlobalFront.Client.UI
             scaler.referenceResolution = PermanentHudPresenter.ReferenceResolutionPixels;
             scaler.matchWidthOrHeight = PermanentHudPresenter.ReferenceMatchWidthOrHeight;
 
+            // Clicks on the buttons need a raycaster on this canvas (ТЗ 6.1-D); the
+            // pointer blocker is a separate mechanism and does not feed uGUI.
+            _canvasObject.AddComponent<GraphicRaycaster>();
+
             _panelObject = new GameObject("ProductionMenuPanel", typeof(RectTransform));
             _panelObject.transform.SetParent(_canvasObject.transform, false);
             _panelObject.layer = _canvasObject.layer;
@@ -230,6 +234,23 @@ namespace GlobalFront.Client.UI
 
             _blocker = blocker;
             _blockerHandle = blocker.AddRectTransform(_panelRect);
+        }
+
+        /// <summary>
+        /// Orders the unit behind one menu slot — the hotkey path (ТЗ 6.1-D, digits
+        /// 1..4) and any other caller that does not click the button. Fails closed
+        /// outside production mode, on an unknown slot, or without the sequence
+        /// authority and sink.
+        /// </summary>
+        public bool TryOrderUnitBySlot(int slot)
+        {
+            if (_mode != MenuMode.Production || _sequences == null || _sink == null ||
+                (uint)slot >= (uint)_entryCount)
+            {
+                return false;
+            }
+
+            return _sequences.TryIssueProduce(_activeSelected, _entries[slot].Id, RequestedTick, _sink);
         }
 
         /// <summary>

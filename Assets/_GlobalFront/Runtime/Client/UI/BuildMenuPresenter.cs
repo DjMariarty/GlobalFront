@@ -120,6 +120,10 @@ namespace GlobalFront.Client.UI
             scaler.referenceResolution = PermanentHudPresenter.ReferenceResolutionPixels;
             scaler.matchWidthOrHeight = PermanentHudPresenter.ReferenceMatchWidthOrHeight;
 
+            // Clicks on the buttons need a raycaster on this canvas (ТЗ 6.1-D); the
+            // pointer blocker is a separate mechanism and does not feed uGUI.
+            _canvasObject.AddComponent<GraphicRaycaster>();
+
             _panelObject = new GameObject("BuildMenuPanel", typeof(RectTransform));
             _panelObject.transform.SetParent(_canvasObject.transform, false);
             _panelObject.layer = _canvasObject.layer;
@@ -213,6 +217,21 @@ namespace GlobalFront.Client.UI
 
             _blocker = blocker;
             _blockerHandle = blocker.AddRectTransform(_panelRect);
+        }
+
+        /// <summary>
+        /// Starts placement of the blueprint behind one menu slot — the hotkey path
+        /// (ТЗ 6.1-D, digits 1..4) and any other caller that does not click the
+        /// button. Fails closed on an unknown slot or a missing controller.
+        /// </summary>
+        public bool TryStartPlacementBySlot(int slot)
+        {
+            if (_controller == null || (uint)slot >= (uint)_entryCount)
+            {
+                return false;
+            }
+
+            return _controller.StartPlacement(_activeBuilder, _entries[slot].Id, _entries[slot]);
         }
 
         /// <summary>

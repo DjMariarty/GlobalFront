@@ -149,6 +149,10 @@ namespace GlobalFront.Client.UI
             scaler.referenceResolution = PermanentHudPresenter.ReferenceResolutionPixels;
             scaler.matchWidthOrHeight = PermanentHudPresenter.ReferenceMatchWidthOrHeight;
 
+            // ТЗ 6.1-D: a raycaster keeps the canvas reachable by the uGUI event
+            // system even though this panel ships no buttons today.
+            _canvasObject.AddComponent<GraphicRaycaster>();
+
             var panelObject = new GameObject("ResourceEconomyPanel", typeof(RectTransform));
             panelObject.transform.SetParent(_canvasObject.transform, false);
             panelObject.layer = _canvasObject.layer;

@@ -218,6 +218,11 @@ namespace GlobalFront.Client.UI
             scaler.referenceResolution = ReferenceResolutionPixels;
             scaler.matchWidthOrHeight = ReferenceMatchWidthOrHeight;
 
+            // ТЗ 6.1-D: the Stop button is a real uGUI Button — without a raycaster
+            // on its canvas the click never reaches it. The pointer blocker is a
+            // separate mechanism and does not feed uGUI.
+            _canvasObject.AddComponent<GraphicRaycaster>();
+
             // Anchored to the bottom-left, because the minimap and the command bar are
             // the two things on screen that always live in the player's peripheral
             // corner. Anchoring there keeps them under the hands through a window resize

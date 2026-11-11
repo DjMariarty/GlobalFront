@@ -11,6 +11,7 @@ using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Simulation;
 using GlobalFront.Core.Snapshot;
+using GlobalFront.DedicatedServer;
 using GlobalFront.Server;
 using GlobalFront.Server.Replication;
 using GlobalFront.Server.Sessions;
@@ -547,6 +548,14 @@ namespace GlobalFront.Client.Presentation
         /// default is the in-process loopback every earlier step ran.
         /// </summary>
         public SliceNetworkMode NetworkMode { get; private set; } = SliceNetworkMode.LocalLoopback;
+
+        /// <summary>
+        /// Which starting roster the loopback host provisions (ТЗ 6.1-D). Set
+        /// before <see cref="Initialize"/> — the same set-before-initialize
+        /// contract the dedicated server runner keeps. <c>RtsStartingBase</c>
+        /// plays the real RTS match: faction HQ, builder, starting cash.
+        /// </summary>
+        public MatchRosterMode RosterMode { get; set; } = MatchRosterMode.PrototypeArmies;
 
         /// <summary>Remote session in <see cref="SliceNetworkMode.DedicatedClient"/>, otherwise null.</summary>
         public RemoteSliceSession RemoteSession => _remoteSession;
@@ -1379,7 +1388,49 @@ namespace GlobalFront.Client.Presentation
             _host.AdvanceRealTime(Time.unscaledDeltaTime);
             PumpReplication();
             StepPresentationFrame(Time.unscaledDeltaTime, Time.unscaledTimeAsDouble);
+            HandleDigitHotkeys();
 #endif
+        }
+
+        /// <summary>
+        /// Digits 1..4 fire the slot of whichever menu is up (ТЗ 6.1-D): the build
+        /// menu starts placement of that building, the production menu orders that
+        /// unit. Same mock-mode gate as the [M] hotkey above — a test-pinned slice
+        /// stays pinned. The keyboard read is here; the decision logic lives in the
+        /// presenters' Try*BySlot methods, which the tests exercise directly.
+        /// </summary>
+        private void HandleDigitHotkeys()
+        {
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            if (keyboard == null)
+            {
+                return;
+            }
+
+            for (var slot = 0; slot < 4; slot++)
+            {
+                var pressed = slot switch
+                {
+                    0 => keyboard.digit1Key.wasPressedThisFrame,
+                    1 => keyboard.digit2Key.wasPressedThisFrame,
+                    2 => keyboard.digit3Key.wasPressedThisFrame,
+                    _ => keyboard.digit4Key.wasPressedThisFrame,
+                };
+
+                if (!pressed)
+                {
+                    continue;
+                }
+
+                if (_buildMenu != null && _buildMenu.IsVisible)
+                {
+                    _buildMenu.TryStartPlacementBySlot(slot);
+                }
+                else if (_productionMenu != null && _productionMenu.IsVisible)
+                {
+                    _productionMenu.TryOrderUnitBySlot(slot);
+                }
+            }
         }
 
         /// <summary>
@@ -1729,6 +1780,12 @@ namespace GlobalFront.Client.Presentation
 
         private void StartMatch(int friendlyCount, int enemyCount, bool enemyAutoAcquire)
         {
+            if (RosterMode == MatchRosterMode.RtsStartingBase)
+            {
+                StartRtsStartingBaseMatch();
+                return;
+            }
+
             var specs = new UnitSpawnSpec[_unitCount];
             for (var index = 0; index < _unitCount; index++)
             {
@@ -1771,6 +1828,48 @@ namespace GlobalFront.Client.Presentation
         }
 
         /// <summary>
+        /// Starts the RTS starting-base roster (ТЗ 6.1-D): each side gets its
+        /// faction HQ, a builder and the starting cash, provisioned by the same
+        /// static the dedicated server uses — the loopback slice plays exactly the
+        /// match a networked client would join. The caller must have sized the
+        /// roster at two units per player (HQ + builder).
+        /// </summary>
+        private void StartRtsStartingBaseMatch()
+        {
+            var config = DedicatedServerRunner.BuildRtsStartingRoster(
+                new[] { _localPlayer, _enemyPlayer },
+                factions: null,
+                MatchTopologyMode.Skirmish1v1);
+
+            if (!_host.TryStartSessionMatch(_match, config, out var entityIds) ||
+                entityIds.Length != _unitCount)
+            {
+                throw new InvalidOperationException("the tactical slice RTS match failed to start.");
+            }
+
+            // Template order: per player, HQ then builder — local first. The kind
+            // tally the pool warmup reads is taken from the facts, not assumed.
+            for (var index = 0; index < _unitCount; index++)
+            {
+                if (index < _friendlyEntities.Length)
+                {
+                    _friendlyEntities[index] = entityIds[index];
+                }
+                else
+                {
+                    _enemyEntities[index - _friendlyEntities.Length] = entityIds[index];
+                }
+            }
+
+            var snapshots = new ServerUnitSnapshot[SimulationConstants.MaxUnitsPerMatch];
+            var snapshotCount = _host.CopySnapshots(snapshots);
+            for (var index = 0; index < snapshotCount; index++)
+            {
+                _entityCountByKind[snapshots[index].UnitKind]++;
+            }
+        }
+
+        /// <summary>
         /// Deterministic cycle across the three archetypes: every third ordinal
         /// is the same kind in both armies, so both sides field all three and the
         /// radar palette, the pool's per-kind free lists and the HUD's archetype
@@ -1809,6 +1908,10 @@ namespace GlobalFront.Client.Presentation
         private void BuildInterface()
         {
             ResolveCameraRig();
+
+            // ТЗ 6.1-D: clicks on the HUD buttons need the uGUI event system; every
+            // canvas this runner builds gets its GraphicRaycaster in its own Build.
+            EventSystemHelper.EnsureEventSystem();
 
             if (_createVisuals)
             {

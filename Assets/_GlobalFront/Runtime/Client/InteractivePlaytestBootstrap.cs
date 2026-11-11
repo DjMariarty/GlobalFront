@@ -34,6 +34,10 @@ namespace GlobalFront.Client
         /// <summary>Menu path of the interactive playtest.</summary>
         public const string MenuPath = "GlobalFront/Playtest/Launch 400-Unit Dedicated Match";
 
+        /// <summary>Menu path of the playable RTS slice (ТЗ 6.1-D): RtsStartingBase roster,
+        /// build/produce/cancel UI live, digits 1..4 as hotkeys.</summary>
+        public const string PlayableMenuPath = "GlobalFront/Playtest/Launch Playable RTS Match (1v1 Base & Build)";
+
         /// <summary>Combatants per side, plus a base each, is the 402-unit roster.</summary>
         public const int UnitsPerPlayer = 200;
 
@@ -41,6 +45,7 @@ namespace GlobalFront.Client
         public const int PlaytestTickRate = 20;
 
         private const string PendingSessionKey = "GlobalFront.InteractivePlaytest.Pending";
+        private const string PlayablePendingSessionKey = "GlobalFront.PlayableRts.Pending";
         private const string ServerObjectName = "[GlobalFront Interactive Playtest Server]";
         private const float ClientConnectTimeoutSeconds = 20f;
 
@@ -53,27 +58,49 @@ namespace GlobalFront.Client
         private GameObject _serverObject;
         private TacticalVerticalSliceRunner _runner;
         private bool _started;
+        private bool _playableRts;
         private float _deadline;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void LaunchIfRequested()
         {
 #if UNITY_EDITOR
-            if (_pendingHandled ||
-                !UnityEditor.SessionState.GetBool(PendingSessionKey, false))
+            if (_pendingHandled)
             {
                 return;
             }
 
-            _pendingHandled = true;
-            UnityEditor.SessionState.SetBool(PendingSessionKey, false);
-            CreateBootstrap();
+            if (UnityEditor.SessionState.GetBool(PendingSessionKey, false))
+            {
+                _pendingHandled = true;
+                UnityEditor.SessionState.SetBool(PendingSessionKey, false);
+                CreateBootstrap(playableRts: false);
+                return;
+            }
+
+            if (UnityEditor.SessionState.GetBool(PlayablePendingSessionKey, false))
+            {
+                _pendingHandled = true;
+                UnityEditor.SessionState.SetBool(PlayablePendingSessionKey, false);
+                CreateBootstrap(playableRts: true);
+            }
 #endif
         }
 
 #if UNITY_EDITOR
         [UnityEditor.MenuItem(MenuPath)]
         public static void LaunchFromMenu()
+        {
+            LaunchFromMenuInternal(playableRts: false);
+        }
+
+        [UnityEditor.MenuItem(PlayableMenuPath)]
+        public static void LaunchPlayableFromMenu()
+        {
+            LaunchFromMenuInternal(playableRts: true);
+        }
+
+        private static void LaunchFromMenuInternal(bool playableRts)
         {
             if (UnityEditor.EditorApplication.isCompiling)
             {
@@ -83,7 +110,7 @@ namespace GlobalFront.Client
 
             if (UnityEditor.EditorApplication.isPlaying)
             {
-                CreateBootstrap();
+                CreateBootstrap(playableRts);
                 return;
             }
 
@@ -92,12 +119,13 @@ namespace GlobalFront.Client
                 return;
             }
 
-            UnityEditor.SessionState.SetBool(PendingSessionKey, true);
+            UnityEditor.SessionState.SetBool(
+                playableRts ? PlayablePendingSessionKey : PendingSessionKey, true);
             UnityEditor.EditorApplication.EnterPlaymode();
         }
 #endif
 
-        private static void CreateBootstrap()
+        private static void CreateBootstrap(bool playableRts)
         {
             if (FindAnyObjectByType<InteractivePlaytestBootstrap>() != null)
             {
@@ -107,7 +135,8 @@ namespace GlobalFront.Client
 
             var root = new GameObject("[GlobalFront Interactive Playtest]");
             DontDestroyOnLoad(root);
-            root.AddComponent<InteractivePlaytestBootstrap>();
+            var bootstrap = root.AddComponent<InteractivePlaytestBootstrap>();
+            bootstrap._playableRts = playableRts;
         }
 
         private void Update()
@@ -145,6 +174,15 @@ namespace GlobalFront.Client
                 _serverObject = new GameObject(ServerObjectName);
                 DontDestroyOnLoad(_serverObject);
                 _server = _serverObject.AddComponent<DedicatedServerRunner>();
+
+                // ТЗ 6.1-D: the playable slice provisions the real RTS roster —
+                // faction HQ, builder, starting cash — through the dedicated
+                // server's own auto-start once both owners have joined. Set before
+                // Initialize, the same contract the headless bootstrap keeps.
+                if (_playableRts)
+                {
+                    _server.RosterMode = MatchRosterMode.RtsStartingBase;
+                }
 
                 // Port 0 asks the OS for a free port, so a previous playtest or a
                 // second editor cannot collide with this one.
@@ -194,13 +232,31 @@ namespace GlobalFront.Client
                     return;
                 }
 
+                _runner.CameraController.EnableEdgePan = true;
+
+                if (_playableRts)
+                {
+                    // The RtsStartingBase roster starts through the server's own
+                    // auto-start (both owners are joined now) — the runner must not
+                    // race it with a manual config. The camera opens on the local
+                    // HQ: skirmish slot 0 sits at (−60 000 mm, 0).
+                    _runner.CameraController.SetFocusPoint(new Vector3(-60f, 0f, 0f), immediate: true);
+                    _runner.CameraController.SetHeight(90f, immediate: true);
+                    _runner.CameraController.SnapToTarget();
+
+                    Debug.Log(
+                        "[GlobalFront] playable RTS match starting: HQ + builder + $10,000. " +
+                        "Select the builder for the build menu (or digits 1..4), right-click to move; " +
+                        "the opponent's base mirrors yours to the east.");
+                    return;
+                }
+
                 if (!host.TryStartSessionMatch(_server.Match, BuildMatchConfig(local, opponent), out _))
                 {
                     Fail("the server refused the 402-unit match.");
                     return;
                 }
 
-                _runner.CameraController.EnableEdgePan = true;
                 _runner.CameraController.SetFocusPoint(new Vector3(-45f, 0f, 0f), immediate: true);
                 _runner.CameraController.SetHeight(90f, immediate: true);
                 _runner.CameraController.SnapToTarget();
