@@ -475,6 +475,7 @@ namespace GlobalFront.Client.Presentation
         private MinimapInteractionController _minimapInteraction;
         private PermanentHudPresenter _permanentHud;
         private SelectionHudPresenter _selectionHud;
+        private ResourceEconomyHudPresenter _resourceHud;
         private RtsCameraController _cameraController;
         private RtsInputManager _inputManager;
         private Camera _viewportCamera;
@@ -599,6 +600,8 @@ namespace GlobalFront.Client.Presentation
         public SelectionHudState SelectionHudModel => _selectionHudModel;
 
         public SelectionHudPresenter SelectionHud => _selectionHud;
+
+        public ResourceEconomyHudPresenter ResourceHud => _resourceHud;
 
         public RtsCameraController CameraController => _cameraController;
 
@@ -931,6 +934,7 @@ namespace GlobalFront.Client.Presentation
             _overlayBatcher.BuildBatches(_binder, _cameraController.transform.rotation);
             _permanentHud.ManualUpdate(unscaledTimeSeconds);
             _selectionHud.ManualUpdate();
+            _resourceHud?.UpdateFromBridge(_bridge);
             _networkHud?.AdvanceRealTime(deltaTimeSeconds);
         }
 
@@ -1158,6 +1162,7 @@ namespace GlobalFront.Client.Presentation
             DestroyWiredComponent(_marqueePresenter);
             DestroyWiredComponent(_permanentHud);
             DestroyWiredComponent(_selectionHud);
+            DestroyWiredComponent(_resourceHud);
             DestroyWiredComponent(_selectionDriver);
             DestroyWiredComponent(_minimapInteraction);
 
@@ -1175,6 +1180,7 @@ namespace GlobalFront.Client.Presentation
             _marqueePresenter = null;
             _permanentHud = null;
             _selectionHud = null;
+            _resourceHud = null;
             _selectionDriver = null;
             _minimapInteraction = null;
             _cameraController = null;
@@ -1746,6 +1752,7 @@ namespace GlobalFront.Client.Presentation
             BuildMarqueeCanvas();
             BuildPermanentHudCanvas();
             BuildSelectionHudCanvas();
+            BuildResourceEconomyHudCanvas();
             BuildSelectionDriver();
         }
 
@@ -1875,6 +1882,15 @@ namespace GlobalFront.Client.Presentation
             _selectionHud.Configure(_selectionHudModel);
             _selectionHud.RegisterBlockingRects(_pointerBlocker);
             _selectionHud.enabled = false;
+        }
+
+        private void BuildResourceEconomyHudCanvas()
+        {
+            var go = CreateWiredGameObject("Resource Economy HUD");
+            _resourceHud = go.AddComponent<ResourceEconomyHudPresenter>();
+            _resourceHud.Build();
+            _resourceHud.RegisterBlockingRects(_pointerBlocker);
+            _resourceHud.enabled = false;
         }
 
         private void BuildSelectionDriver()
