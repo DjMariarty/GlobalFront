@@ -1356,6 +1356,7 @@ namespace GlobalFront.Client.Presentation
                 // RemoteSliceSession.Pump owns the OD-20 countdown clock.
                 PumpNetwork(_remoteSession.Clock.NowMs);
                 StepPresentationFrame(Time.unscaledDeltaTime, Time.unscaledTimeAsDouble);
+                HandleDigitHotkeys();
                 return;
             }
 
@@ -2368,6 +2369,7 @@ namespace GlobalFront.Client.Presentation
             AddPrototype(UnitKinds.Scout, 2.6f, 2.2f, 3.4f, 1.6f, new Color(0.20f, 0.45f, 0.85f, 1f));
             AddPrototype(UnitKinds.Tank, 3.6f, 2.6f, 4.6f, 1.4f, new Color(0.42f, 0.46f, 0.34f, 1f));
             AddPrototype(UnitKinds.BaseStructure, 5.5f, 6.5f, 5.5f, 0.0f, new Color(0.72f, 0.55f, 0.22f, 1f));
+            AddPrototype(UnitKinds.Infantry, 1.2f, 1.8f, 1.2f, 0.0f, new Color(0.20f, 0.65f, 0.35f, 1f));
         }
 
         private void AddPrototype(byte kind, float width, float height, float depth, float turretSize, Color color)

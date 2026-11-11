@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using GlobalFront.Client;
 using GlobalFront.Client.Catalog;
@@ -12,6 +13,8 @@ using GlobalFront.Core.Simulation;
 using GlobalFront.Core.Structures;
 using GlobalFront.DedicatedServer;
 using GlobalFront.Server;
+using GlobalFront.Server.Sessions;
+using GlobalFront.Server.Transport;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -251,6 +254,85 @@ namespace GlobalFront.Tests.EditMode.Client
             Assert.That(command.Blueprint, Is.EqualTo(menu.GetEntry(0).Id));
         }
 
+        [Test]
+        public void PlayableSlice_BootstrapDedicatedPath_PhantomOpponentStartsRtsRoster()
+        {
+            // The live-click path the menu drives: a real dedicated client plus a
+            // phantom opponent session. This is the regression that bit the first
+            // manual playtest: the server's auto-start keys on transport
+            // handshakes, the phantom never rides one, so no match started at all —
+            // empty map, zero credits. The bootstrap must start the RTS roster
+            // manually, and the roster must reach the client world.
+            var pipe = new VirtualNetworkPipe(new ImpairmentProfile());
+            var clock = new VirtualTransportClock();
+            var serverAddress = pipe.CreateEndpoint();
+            var serverCarrier = OwnDatagramCarrier.CreateServer(pipe, serverAddress, clock);
+
+            var serverObject = new GameObject("PlayableSliceE2ETests_Server");
+            _created.Add(serverObject);
+            var serverRunner = serverObject.AddComponent<DedicatedServerRunner>();
+            serverRunner.RosterMode = MatchRosterMode.RtsStartingBase;
+            serverRunner.Initialize(serverCarrier, clock);
+
+            var client = new RemoteSliceSession(
+                OwnDatagramCarrier.CreateClient(pipe, pipe.CreateEndpoint(), serverAddress, clock), clock);
+            try
+            {
+                client.Connect("virtual", 0);
+                Assert.That(
+                    PumpUntil(serverRunner, pipe, clock, () => client.IsConnected,
+                        "the client must reach the server", client), Is.True);
+
+                var host = serverRunner.Host;
+                var opponentSession = host.CreateSession(host.CreateConnectionHandle());
+                Assert.That(
+                    host.TryJoinMatch(opponentSession, serverRunner.Match, out var opponent),
+                    Is.EqualTo(JoinResult.Assigned));
+
+                var local = client.Endpoint.Player;
+                Assert.That(local.IsValid, Is.True);
+                Assert.That(
+                    host.TryStartSessionMatch(
+                        serverRunner.Match,
+                        DedicatedServerRunner.BuildRtsStartingRoster(
+                            new[] { local, opponent }, factions: null, MatchTopologyMode.Skirmish1v1),
+                        out _),
+                    Is.True);
+
+                Assert.That(
+                    PumpUntil(
+                        serverRunner, pipe, clock,
+                        () => serverRunner.IsMatchActive &&
+                              serverRunner.Host.UnitCount == 4 &&
+                              client.World.LiveCount == 2,
+                        "the RTS roster must provision and replicate own units to the client",
+                        client), Is.True);
+
+                var snapshots = new ServerUnitSnapshot[SimulationConstants.MaxUnitsPerMatch];
+                serverRunner.Host.CopySnapshots(snapshots);
+                Assert.That(
+                    FindSnapshot(snapshots, LocalPlayerId, HqBlueprint.Value).Position,
+                    Is.EqualTo(new WorldPointMm(-60_000, 0)));
+                Assert.That(
+                    FindSnapshot(snapshots, LocalPlayerId, BuilderBlueprint.Value).Position,
+                    Is.EqualTo(new WorldPointMm(-55_000, 0)));
+                Assert.That(
+                    serverRunner.Host.Server.Economy.GetCredits(LocalPlayerId),
+                    Is.EqualTo(DedicatedServerRunner.DefaultStartingCredits));
+
+                // The player's own HQ must be in the client's world — the thing the
+                // empty-map report was about. Two units, not four: Fog of War hides
+                // the opponent's base until contact.
+                var (hqEntity, _) = FindUnitInWorld(client.World, LocalPlayerId, HqBlueprint);
+                Assert.That(hqEntity.IsValid, Is.True);
+            }
+            finally
+            {
+                client.Dispose();
+                serverRunner.Shutdown();
+            }
+        }
+
         // ---------------------------------------------------------------- helpers
 
         private GameObject Root()
@@ -280,13 +362,16 @@ namespace GlobalFront.Tests.EditMode.Client
         }
 
         private (EntityId entity, int slot) FindLocalUnit(
-            TacticalVerticalSliceRunner runner, BlueprintId blueprint)
+            TacticalVerticalSliceRunner runner, BlueprintId blueprint) =>
+            FindUnitInWorld(runner.World, runner.LocalPlayer, blueprint);
+
+        private (EntityId entity, int slot) FindUnitInWorld(
+            ClientReplicationWorld world, PlayerId owner, BlueprintId blueprint)
         {
-            var world = runner.World;
             for (var slot = 0; slot < world.Capacity; slot++)
             {
                 if (!world.TryGetSlotState(slot, out var state) ||
-                    state.Owner != runner.LocalPlayer ||
+                    state.Owner != owner ||
                     state.Blueprint != blueprint)
                 {
                     continue;
@@ -296,6 +381,49 @@ namespace GlobalFront.Tests.EditMode.Client
             }
 
             return (default, -1);
+        }
+
+        private static bool PumpUntil(
+            DedicatedServerRunner serverRunner,
+            VirtualNetworkPipe pipe,
+            VirtualTransportClock clock,
+            Func<bool> condition,
+            string message,
+            RemoteSliceSession session)
+        {
+            for (var elapsed = 0; elapsed < 15_000 && !condition(); elapsed += 10)
+            {
+                pipe.Advance(10);
+                clock.Advance(10);
+                serverRunner.Update();
+                session?.Pump(clock.NowMs);
+            }
+
+            if (!condition())
+            {
+                Assert.Fail(message + $" (state: active={serverRunner.IsMatchActive} " +
+                    $"units={serverRunner.Host?.UnitCount.ToString() ?? "n/a"} " +
+                    $"clientUnits={session?.World.LiveCount.ToString() ?? "n/a"})");
+                return false;
+            }
+
+            return true;
+        }
+
+        private static ServerUnitSnapshot FindSnapshot(
+            ServerUnitSnapshot[] snapshots, PlayerId owner, ushort blueprintId)
+        {
+            for (var index = 0; index < snapshots.Length; index++)
+            {
+                if (snapshots[index].Owner == owner &&
+                    snapshots[index].BlueprintId == blueprintId)
+                {
+                    return snapshots[index];
+                }
+            }
+
+            Assert.Fail($"no unit with blueprint {blueprintId} belongs to player {owner.Value}");
+            return default;
         }
 
         private ClientUnitState GetWorldState(TacticalVerticalSliceRunner runner, EntityId entity)

@@ -175,10 +175,9 @@ namespace GlobalFront.Client
                 DontDestroyOnLoad(_serverObject);
                 _server = _serverObject.AddComponent<DedicatedServerRunner>();
 
-                // ТЗ 6.1-D: the playable slice provisions the real RTS roster —
-                // faction HQ, builder, starting cash — through the dedicated
-                // server's own auto-start once both owners have joined. Set before
-                // Initialize, the same contract the headless bootstrap keeps.
+                // The playtest bootstrap starts the match explicitly once the client
+                // connects and the phantom opponent is assigned, so disable auto-start.
+                _server.AutoStartMatch = false;
                 if (_playableRts)
                 {
                     _server.RosterMode = MatchRosterMode.RtsStartingBase;
@@ -236,16 +235,30 @@ namespace GlobalFront.Client
 
                 if (_playableRts)
                 {
-                    // The RtsStartingBase roster starts through the server's own
-                    // auto-start (both owners are joined now) — the runner must not
-                    // race it with a manual config. The camera opens on the local
-                    // HQ: skirmish slot 0 sits at (−60 000 mm, 0).
+                    // The phantom session never travels the transport handshake, so
+                    // the server's own TryStartMatchWhenReady (keyed on handshakes)
+                    // still sees one player — the RTS roster must start manually,
+                    // exactly like the 402-unit path above, just with the starting
+                    // base config: faction HQ, builder, $10,000 per side.
+                    var rtsOwners = new[] { local, opponent };
+                    if (!host.TryStartSessionMatch(
+                            _server.Match,
+                            DedicatedServerRunner.BuildRtsStartingRoster(
+                                rtsOwners, factions: null, MatchTopologyMode.Skirmish1v1),
+                            out _))
+                    {
+                        Fail("the server refused the RTS starting-base match.");
+                        return;
+                    }
+
+                    // The camera opens on the local HQ: skirmish slot 0 sits at
+                    // (−60 000 mm, 0).
                     _runner.CameraController.SetFocusPoint(new Vector3(-60f, 0f, 0f), immediate: true);
                     _runner.CameraController.SetHeight(90f, immediate: true);
                     _runner.CameraController.SnapToTarget();
 
                     Debug.Log(
-                        "[GlobalFront] playable RTS match starting: HQ + builder + $10,000. " +
+                        "[GlobalFront] playable RTS match running: HQ + builder + $10,000. " +
                         "Select the builder for the build menu (or digits 1..4), right-click to move; " +
                         "the opponent's base mirrors yours to the east.");
                     return;
