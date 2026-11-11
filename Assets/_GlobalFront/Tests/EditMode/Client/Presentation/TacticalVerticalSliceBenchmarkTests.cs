@@ -992,8 +992,8 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Assert.That(runner.PermanentHud.IsBuilt, Is.True);
             Assert.That(runner.SelectionHud.IsBuilt, Is.True);
             Assert.That(runner.MarqueePresenter.IsBuilt, Is.True);
-            Assert.That(runner.PointerBlocker.UsedCount, Is.EqualTo(4),
-                "minimap, command bar, selection panel and resource panel must all block the pointer");
+            Assert.That(runner.PointerBlocker.UsedCount, Is.EqualTo(5),
+                "minimap, command bar, selection panel, resource panel and build menu must all block the pointer");
             Assert.That(runner.InputManager, Is.Not.Null);
             Assert.That(runner.InputManager.IsMockMode, Is.True,
                 "a headless slice is stepped by its test, not by wherever the editor's mouse is");

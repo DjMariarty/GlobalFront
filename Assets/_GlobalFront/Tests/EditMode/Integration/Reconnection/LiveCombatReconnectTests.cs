@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using GlobalFront.Client;
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -790,6 +791,20 @@ namespace GlobalFront.Tests.EditMode.Integration.Reconnection
                 CoreEntityId[] entities)
             {
                 var length = CommandWireCodec.EncodeStop(_buffer, header, entities);
+                return _link.SendCommand(_buffer, length)
+                    ? MatchCommandRejection.None
+                    : MatchCommandRejection.SessionRejected;
+            }
+
+            public MatchCommandRejection TrySubmitBuild(
+                CommandHeader header,
+                CoreEntityId builder,
+                BlueprintId blueprint,
+                int gridCellX,
+                int gridCellZ)
+            {
+                var length = CommandWireCodec.EncodeBuild(
+                    _buffer, header, blueprint, gridCellX, gridCellZ, builder);
                 return _link.SendCommand(_buffer, length)
                     ? MatchCommandRejection.None
                     : MatchCommandRejection.SessionRejected;

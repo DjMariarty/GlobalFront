@@ -1,5 +1,6 @@
 using System;
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -959,6 +960,63 @@ namespace GlobalFront.Client.Presentation
             return Emit(GameCommandType.Move, destination, default, requestedTick, sink);
         }
 
+        /// <summary>
+        /// Issues a build order for an explicit builder, blueprint and grid cell
+        /// (ТЗ 6.1-B). Explicit arguments on purpose: the placement mode owns the
+        /// builder/cell decision, and this method only guarantees that the Build
+        /// shares the one per-player sequence this controller mints, so the host's
+        /// monotonic watermark never answers a build with <c>DuplicateSequence</c>.
+        /// </summary>
+        /// <returns>True when a command was handed to the sink.</returns>
+        public bool TryIssueBuild(
+            EntityId builder,
+            BlueprintId blueprint,
+            int gridCellX,
+            int gridCellZ,
+            ulong requestedTick,
+            IUnitCommandSink sink)
+        {
+            if (sink == null || !LocalPlayerId.IsValid || !builder.IsValid || !blueprint.IsValid)
+            {
+                return false;
+            }
+
+            var header = new CommandHeader(
+                LocalPlayerId, NextCommandSequence(), requestedTick, GameCommandType.Build);
+            sink.Submit(new IssuedCommand(
+                header,
+                Array.Empty<EntityId>(),
+                0,
+                default,
+                default,
+                default,
+                builder,
+                blueprint,
+                gridCellX,
+                gridCellZ));
+            return true;
+        }
+
+        /// <summary>
+        /// Mints the next command sequence for the local player, skipping the value
+        /// <c>0</c> that <c>CommandHeader.Validate</c> refuses. The one authority for
+        /// client-issued sequences: MatchServer answers a sequence that does not beat
+        /// the player's last accepted one with <c>DuplicateSequence</c>, so every
+        /// command author on the client has to draw from this counter.
+        /// </summary>
+        public uint NextCommandSequence()
+        {
+            var sequence = _nextSequence++;
+            if (_nextSequence == 0)
+            {
+                // That wrap takes 4 billion commands from one client, so no match
+                // reaches it; 0 is the only value worth guarding.
+                _nextSequence = 1;
+            }
+
+            return sequence;
+        }
+
         // ------------------------------------------------------------------- picking
 
         /// <summary>
@@ -1223,17 +1281,7 @@ namespace GlobalFront.Client.Presentation
                     _commandEntities[index] = new EntityId(_selectedEntities[start + index]);
                 }
 
-                var sequence = _nextSequence++;
-                if (_nextSequence == 0)
-                {
-                    // CommandHeader.Validate answers a Sequence of 0 with MissingSequence, and
-                    // stepping over it serves that rule alone. MatchServer's own requirement
-                    // is per player and monotonic — a sequence must beat the last one accepted
-                    // from this player or it is a DuplicateSequence — which a wrapped counter
-                    // cannot satisfy either way. That wrap takes 4 billion commands from one
-                    // client, so no match reaches it; 0 is the only value worth guarding.
-                    _nextSequence = 1;
-                }
+                var sequence = NextCommandSequence();
 
                 var header = new CommandHeader(LocalPlayerId, sequence, requestedTick, type);
                 sink.Submit(new IssuedCommand(

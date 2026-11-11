@@ -6,6 +6,7 @@ using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Presentation;
 using GlobalFront.Client.Replication;
 using GlobalFront.Client.UI;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -4161,6 +4162,13 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 EntityId target) => Rejection;
 
             public MatchCommandRejection TrySubmitStop(CommandHeader header, EntityId[] entities) => Rejection;
+
+            public MatchCommandRejection TrySubmitBuild(
+                CommandHeader header,
+                EntityId builder,
+                BlueprintId blueprint,
+                int gridCellX,
+                int gridCellZ) => Rejection;
         }
 
         /// <summary>

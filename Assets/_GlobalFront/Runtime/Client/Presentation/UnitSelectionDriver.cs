@@ -42,6 +42,17 @@ namespace GlobalFront.Client.Presentation
         /// </summary>
         public ulong RequestedTick { get; set; }
 
+        /// <summary>
+        /// True while a modal pointer mode — building placement (ТЗ 6.1-B) — owns the
+        /// battlefield pointer. The loop owner raises this before the frame the mode
+        /// begins and lowers it after the frame it ends; in between the driver reads
+        /// the mouse for nothing: a right click must cancel the ghost, not also march
+        /// the builder, and a left click confirms the ghost, not also drag a marquee.
+        /// The minimap keeps answering the left button (a camera that stops following
+        /// the ghost's owner is a camera the placement never asked for).
+        /// </summary>
+        public bool IsPointerInputOwnedByModalMode { get; set; }
+
         /// <summary>The selection state this driver advances.</summary>
         public UnitSelectionController Controller => _controller;
 
@@ -211,14 +222,15 @@ namespace GlobalFront.Client.Presentation
                 // The right button is the one that has to be gated on the panel: outside
                 // the HUD it already means "move the squad to that ground point", and a
                 // radar that answered the same click would issue a second move to the
-                // map coordinate behind the widget.
-                if (inputManager.IsRightMouseButtonUp && overHud)
+                // map coordinate behind the widget. A modal pointer mode owns the right
+                // button everywhere for its duration — its cancel, not a radar order.
+                if (inputManager.IsRightMouseButtonUp && overHud && !IsPointerInputOwnedByModalMode)
                 {
                     minimapInteraction.HandleRightPointerUp(pointer);
                 }
             }
 
-            if (overHud)
+            if (overHud || IsPointerInputOwnedByModalMode)
             {
                 // A held press that travelled into a panel is abandoned rather than
                 // resolved, and abandoning leaves the selection exactly as the battlefield

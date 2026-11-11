@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
@@ -795,6 +796,28 @@ namespace GlobalFront.Server
             }
 
             return SessionCommandResult.FromMatch(_server.TryEnqueueStop(header, entities));
+        }
+
+        /// <summary>Session-gated build submission (ТЗ 6.1-B). See <see cref="TrySessionMove"/>:
+        /// the session gate decides attribution first; only a command from a
+        /// connected session whose bound PlayerId equals <c>header.Player</c>
+        /// reaches the unchanged <see cref="MatchServer.TryOrderBuild"/> validation.</summary>
+        public SessionCommandResult TrySessionBuild(
+            SessionId session,
+            CommandHeader header,
+            EntityId builder,
+            BlueprintId blueprint,
+            int gridCellX,
+            int gridCellZ)
+        {
+            var rejection = _sessions.ValidateCommand(session, header);
+            if (rejection != SessionRejection.None)
+            {
+                return SessionCommandResult.Rejected(rejection);
+            }
+
+            return SessionCommandResult.FromMatch(
+                _server.TryOrderBuild(header, builder, blueprint, gridCellX, gridCellZ));
         }
 
         /// <summary>

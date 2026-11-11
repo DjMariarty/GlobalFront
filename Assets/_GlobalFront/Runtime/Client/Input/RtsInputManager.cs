@@ -45,6 +45,7 @@ namespace GlobalFront.Client
         private bool _mockRightButtonUp;
         private bool _mockShiftPressed;
         private bool _mockStopRequested;
+        private bool _mockCancelPlacementRequested;
 
         // Hardware state
         private Vector2 _moveInput;
@@ -61,6 +62,7 @@ namespace GlobalFront.Client
         private bool _rightButtonUp;
         private bool _hardwareShiftPressed;
         private bool _hardwareStopRequested;
+        private bool _hardwareCancelPlacementRequested;
 
         [Header("Target Camera")]
         [SerializeField] private Camera targetCamera;
@@ -108,6 +110,15 @@ namespace GlobalFront.Client
         /// "halt", so neither costs a reach.
         /// </summary>
         public bool StopRequested => isMockMode ? _mockStopRequested : _hardwareStopRequested;
+
+        /// <summary>
+        /// One-shot cancel request for a modal pointer mode (ТЗ 6.1-B): Escape ends
+        /// building placement the same way a right click does. Edge-shaped like
+        /// <see cref="StopRequested"/> — the hardware path reports the Escape key's
+        /// was-pressed-this-frame, and the mock path holds whatever the test last set.
+        /// </summary>
+        public bool IsCancelPlacementRequested =>
+            isMockMode ? _mockCancelPlacementRequested : _hardwareCancelPlacementRequested;
 
         /// <summary>
         /// Raycast world position of the mouse on the ground plane (Y = 0).
@@ -238,12 +249,14 @@ namespace GlobalFront.Client
                 // X and H rather than S, which the pan rig already owns. See StopRequested.
                 _hardwareStopRequested = keyboard.xKey.wasPressedThisFrame ||
                                          keyboard.hKey.wasPressedThisFrame;
+                _hardwareCancelPlacementRequested = keyboard.escapeKey.wasPressedThisFrame;
             }
             else
             {
                 _resetRotation = false;
                 _hardwareShiftPressed = false;
                 _hardwareStopRequested = false;
+                _hardwareCancelPlacementRequested = false;
             }
         }
 
@@ -409,6 +422,12 @@ namespace GlobalFront.Client
             _mockStopRequested = stopRequested;
         }
 
+        /// <summary>Injects the edge-triggered cancel (Escape) request.</summary>
+        public void SetMockCancelRequested(bool cancelRequested)
+        {
+            _mockCancelPlacementRequested = cancelRequested;
+        }
+
         public void SetMockMouseButton(int button, bool down, bool pressed, bool up)
         {
             if (button == 0)
@@ -441,6 +460,7 @@ namespace GlobalFront.Client
             _mockRightButtonUp = false;
             _mockShiftPressed = false;
             _mockStopRequested = false;
+            _mockCancelPlacementRequested = false;
         }
 
         #endregion

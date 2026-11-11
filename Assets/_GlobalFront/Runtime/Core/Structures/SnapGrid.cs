@@ -39,6 +39,27 @@ namespace GlobalFront.Core.Structures
         }
 
         /// <summary>
+        /// Floors <paramref name="coordMm"/> onto the grid cell that contains it
+        /// (ТЗ 6.1-B). Cell <c>n</c> covers <c>[n * step, (n + 1) * step)</c> and its
+        /// centre sits at <c>n * step + step / 2</c> — the exact mapping
+        /// <c>MatchServer.TryOrderBuild</c> applies to wire grid cells, so the client's
+        /// ghost and the server's building land on the same lattice. The negative
+        /// branch shifts before dividing because C# integer division truncates toward
+        /// zero, and a cell floor must not.
+        /// </summary>
+        public static int WorldMmToGridCell(int coordMm, int stepMm = DefaultSnapStepMm)
+        {
+            if (stepMm <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(stepMm), stepMm, "Snap step must be strictly positive.");
+            }
+
+            return coordMm >= 0
+                ? coordMm / stepMm
+                : (coordMm - stepMm + 1) / stepMm;
+        }
+
+        /// <summary>
         /// True when both axes of <paramref name="point"/> sit inside the map
         /// extent. Pure integer bounds test — added in Step 5.3.1 for rally
         /// points; default extent is the OD-27 competitive map.

@@ -5,6 +5,7 @@ using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Presentation;
 using GlobalFront.Client.Replication;
 using GlobalFront.Client.UI;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -2641,6 +2642,18 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             {
                 LastHeader = header;
                 LastEntities = entities;
+                return MatchCommandRejection.None;
+            }
+
+            public MatchCommandRejection TrySubmitBuild(
+                CommandHeader header,
+                EntityId builder,
+                BlueprintId blueprint,
+                int gridCellX,
+                int gridCellZ)
+            {
+                LastHeader = header;
+                LastEntities = Array.Empty<EntityId>();
                 return MatchCommandRejection.None;
             }
         }

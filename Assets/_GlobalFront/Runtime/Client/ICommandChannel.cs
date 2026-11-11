@@ -1,3 +1,4 @@
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -54,5 +55,17 @@ namespace GlobalFront.Client
         MatchCommandRejection TrySubmitStop(
             CommandHeader header,
             EntityId[] entities);
+
+        /// <summary>
+        /// Submits a build command (ТЗ 6.1-B) to the authoritative backend. The
+        /// backend resolves the blueprint, validates the builder and checks the
+        /// grid cell against the placement registry before spending credits.
+        /// </summary>
+        MatchCommandRejection TrySubmitBuild(
+            CommandHeader header,
+            EntityId builder,
+            BlueprintId blueprint,
+            int gridCellX,
+            int gridCellZ);
     }
 }

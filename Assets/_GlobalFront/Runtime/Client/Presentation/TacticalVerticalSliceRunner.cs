@@ -1,7 +1,9 @@
 using System;
 using GlobalFront.Client.Catalog;
+using GlobalFront.Client.Placement;
 using GlobalFront.Client.Replication;
 using GlobalFront.Client.UI;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
@@ -457,6 +459,7 @@ namespace GlobalFront.Client.Presentation
         private ClientReplicationReceiver _receiver;
         private ClientTransportReplicationBridge _bridge;
         private ClientReplicationWorld _world;
+        private IBlueprintCatalog _blueprints;
         private UnitCatalog _catalog;
         private UnitViewTickBuffer _tickBuffer;
         private UnitViewPool _viewPool;
@@ -468,6 +471,9 @@ namespace GlobalFront.Client.Presentation
         private TacticalHudPointerBlocker _pointerBlocker;
         private MinimapRadarModel _radarModel;
         private SelectionHudState _selectionHudModel;
+        private BuildingPlacementController _placementController;
+        private BuildingPlacementGhostView _ghostView;
+        private BuildMenuPresenter _buildMenu;
 
         // Components: the runner steps all of these itself.
         private UnitSelectionDriver _selectionDriver;
@@ -567,6 +573,14 @@ namespace GlobalFront.Client.Presentation
 
         public ClientTransportReplicationBridge Bridge => _bridge;
 
+        /// <summary>
+        /// The synced credit balance the placement mode and build menu gate on.
+        /// Fail-closed: until the first PlayerStateSync lands (1 Hz), the client
+        /// assumes it cannot afford anything and the ghost stays red.
+        /// </summary>
+        public int LocalCredits =>
+            _resourceHud != null && _resourceHud.State.HasState ? _resourceHud.State.Credits : 0;
+
         public ClientReplicationWorld World => _world;
 
         public UnitCatalog Catalog => _catalog;
@@ -602,6 +616,15 @@ namespace GlobalFront.Client.Presentation
         public SelectionHudPresenter SelectionHud => _selectionHud;
 
         public ResourceEconomyHudPresenter ResourceHud => _resourceHud;
+
+        /// <summary>The blueprint catalog the placement mode and build menu list from.</summary>
+        public IBlueprintCatalog Blueprints => _blueprints;
+
+        public BuildingPlacementController PlacementController => _placementController;
+
+        public BuildingPlacementGhostView PlacementGhost => _ghostView;
+
+        public BuildMenuPresenter BuildMenu => _buildMenu;
 
         public RtsCameraController CameraController => _cameraController;
 
@@ -931,6 +954,25 @@ namespace GlobalFront.Client.Presentation
             }
 
             _selectionDriver.ManualUpdate(unscaledTimeSeconds);
+
+            // The placement mode reads the pointer the driver just sampled and, while
+            // it owns the battlefield click, the driver is told to stand down from
+            // issuing orders — a right click cancels the ghost, it does not also
+            // march the builder. The build menu mirrors the single-selected-builder
+            // state, its buttons greyed by the synced credit balance.
+            if (_placementController != null)
+            {
+                _placementController.SetProjector(_selectionDriver.PointerProjector);
+                _placementController.ManualUpdate(requestedTick, LocalCredits);
+                _selectionDriver.IsPointerInputOwnedByModalMode = _placementController.IsPlacing;
+
+                var hasBuilder = BuildingPlacementController.TryGetSingleSelectedBuilder(
+                    _selection, _world, out var placementBuilder, out var placementBlueprint);
+                _buildMenu?.Sync(
+                    hasBuilder, placementBuilder,
+                    placementBlueprint.DeduceFaction(), LocalCredits);
+            }
+
             _overlayBatcher.BuildBatches(_binder, _cameraController.transform.rotation);
             _permanentHud.ManualUpdate(unscaledTimeSeconds);
             _selectionHud.ManualUpdate();
@@ -1163,6 +1205,8 @@ namespace GlobalFront.Client.Presentation
             DestroyWiredComponent(_permanentHud);
             DestroyWiredComponent(_selectionHud);
             DestroyWiredComponent(_resourceHud);
+            DestroyWiredComponent(_ghostView);
+            DestroyWiredComponent(_buildMenu);
             DestroyWiredComponent(_selectionDriver);
             DestroyWiredComponent(_minimapInteraction);
 
@@ -1181,6 +1225,10 @@ namespace GlobalFront.Client.Presentation
             _permanentHud = null;
             _selectionHud = null;
             _resourceHud = null;
+            _placementController = null;
+            _ghostView = null;
+            _buildMenu = null;
+            _blueprints = null;
             _selectionDriver = null;
             _minimapInteraction = null;
             _cameraController = null;
@@ -1604,6 +1652,12 @@ namespace GlobalFront.Client.Presentation
         private void BuildPresentation()
         {
             _catalog = CreateSliceCatalog();
+
+            // The placement mode and the build menu read the authoritative blueprint
+            // table (footprints, costs, factions), not the presentation catalog —
+            // one load-time construction, shared by both.
+            _blueprints = DefaultBlueprintCatalog.Create();
+
             _tickBuffer = new UnitViewTickBuffer(
                 ClientReplicationWorld.DefaultCapacity,
                 SimulationConstants.ServerTickDurationSeconds,
@@ -1754,6 +1808,7 @@ namespace GlobalFront.Client.Presentation
             BuildSelectionHudCanvas();
             BuildResourceEconomyHudCanvas();
             BuildSelectionDriver();
+            BuildBuildingPlacement();
         }
 
         private void ResolveCameraRig()
@@ -1891,6 +1946,30 @@ namespace GlobalFront.Client.Presentation
             _resourceHud.Build();
             _resourceHud.RegisterBlockingRects(_pointerBlocker);
             _resourceHud.enabled = false;
+        }
+
+        /// <summary>
+        /// Wires the building placement mode (ТЗ 6.1-B): the controller over the
+        /// replicated world and the authoritative blueprint table, the ghost quad it
+        /// keeps informed, and the build menu row its buttons start placement from.
+        /// The projector is re-pushed from the selection driver every frame, so a
+        /// test that swaps the driver's mapping is picked up live.
+        /// </summary>
+        private void BuildBuildingPlacement()
+        {
+            _placementController = new BuildingPlacementController(
+                _world, _blueprints, _inputManager, _pointerBlocker, _selection, _commandSink);
+
+            var ghostGo = CreateWiredGameObject("Building Placement Ghost");
+            _ghostView = ghostGo.AddComponent<BuildingPlacementGhostView>();
+            _ghostView.Build();
+            _placementController.AttachView(_ghostView);
+
+            var menuGo = CreateWiredGameObject("Building Placement Menu");
+            _buildMenu = menuGo.AddComponent<BuildMenuPresenter>();
+            _buildMenu.Build();
+            _buildMenu.Configure(_blueprints, _placementController);
+            _buildMenu.RegisterBlockingRects(_pointerBlocker);
         }
 
         private void BuildSelectionDriver()

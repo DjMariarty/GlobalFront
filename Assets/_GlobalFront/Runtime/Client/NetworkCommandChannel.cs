@@ -1,4 +1,5 @@
 using System;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -101,6 +102,30 @@ namespace GlobalFront.Client
             }
 
             var length = CommandWireCodec.EncodeStop(_encodeBuffer, header, entities);
+            return _endpoint.TrySendCommand(_encodeBuffer, length)
+                ? MatchCommandRejection.None
+                : MatchCommandRejection.SessionRejected;
+        }
+
+        public MatchCommandRejection TrySubmitBuild(
+            CommandHeader header,
+            EntityId builder,
+            BlueprintId blueprint,
+            int gridCellX,
+            int gridCellZ)
+        {
+            if (_endpoint.State != ClientTransportState.Established)
+            {
+                return MatchCommandRejection.SessionRejected;
+            }
+
+            if (!builder.IsValid || blueprint.Value == 0)
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            var length = CommandWireCodec.EncodeBuild(
+                _encodeBuffer, header, blueprint, gridCellX, gridCellZ, builder);
             return _endpoint.TrySendCommand(_encodeBuffer, length)
                 ? MatchCommandRejection.None
                 : MatchCommandRejection.SessionRejected;

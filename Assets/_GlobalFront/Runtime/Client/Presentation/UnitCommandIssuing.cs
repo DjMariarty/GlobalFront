@@ -1,4 +1,5 @@
 using System;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
@@ -39,7 +40,11 @@ namespace GlobalFront.Client.Presentation
             int entityCount,
             WorldPointMm destination,
             EntityId target,
-            FormationSpec formation)
+            FormationSpec formation,
+            EntityId builder = default,
+            BlueprintId blueprint = default,
+            int gridCellX = 0,
+            int gridCellZ = 0)
         {
             _entities = entities;
             _entityCount = entityCount;
@@ -47,6 +52,10 @@ namespace GlobalFront.Client.Presentation
             Destination = destination;
             Target = target;
             Formation = formation;
+            Builder = builder;
+            Blueprint = blueprint;
+            GridCellX = gridCellX;
+            GridCellZ = gridCellZ;
         }
 
         /// <summary>Player attribution, sequence and requested tick.</summary>
@@ -60,6 +69,18 @@ namespace GlobalFront.Client.Presentation
 
         /// <summary>Formation the move destination is spread into.</summary>
         public FormationSpec Formation { get; }
+
+        /// <summary>The builder a build command orders around; meaningless otherwise.</summary>
+        public EntityId Builder { get; }
+
+        /// <summary>The blueprint a build command places; meaningless otherwise.</summary>
+        public BlueprintId Blueprint { get; }
+
+        /// <summary>Grid cell a build command places at; meaningless otherwise.</summary>
+        public int GridCellX { get; }
+
+        /// <summary>Grid cell a build command places at; meaningless otherwise.</summary>
+        public int GridCellZ { get; }
 
         /// <summary>The request kind, carried by the header.</summary>
         public GameCommandType Kind => Header.Type;
@@ -165,6 +186,12 @@ namespace GlobalFront.Client.Presentation
                     entities,
                     command.Target),
                 GameCommandType.Stop => _channel.TrySubmitStop(command.Header, entities),
+                GameCommandType.Build => _channel.TrySubmitBuild(
+                    command.Header,
+                    command.Builder,
+                    command.Blueprint,
+                    command.GridCellX,
+                    command.GridCellZ),
                 _ => MatchCommandRejection.HeaderRejected,
             };
 

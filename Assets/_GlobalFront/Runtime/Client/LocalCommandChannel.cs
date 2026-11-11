@@ -1,4 +1,5 @@
 using System;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
@@ -76,6 +77,15 @@ namespace GlobalFront.Client
             CommandHeader header,
             EntityId[] entities) =>
             ToRejection(_host.TrySessionStop(_session, header, entities));
+
+        /// <inheritdoc/>
+        public MatchCommandRejection TrySubmitBuild(
+            CommandHeader header,
+            EntityId builder,
+            BlueprintId blueprint,
+            int gridCellX,
+            int gridCellZ) =>
+            ToRejection(_host.TrySessionBuild(_session, header, builder, blueprint, gridCellX, gridCellZ));
 
         /// <summary>
         /// Collapses the session-gated result onto the Phase 2.2 channel
