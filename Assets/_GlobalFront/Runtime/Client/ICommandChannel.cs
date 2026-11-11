@@ -67,5 +67,26 @@ namespace GlobalFront.Client
             BlueprintId blueprint,
             int gridCellX,
             int gridCellZ);
+
+        /// <summary>
+        /// Submits a production order (ТЗ 6.1-C) to the authoritative backend. The
+        /// backend resolves the blueprint, validates the factory and debits the
+        /// cost before enqueuing the unit.
+        /// </summary>
+        MatchCommandRejection TrySubmitProduce(
+            CommandHeader header,
+            EntityId factory,
+            BlueprintId blueprint);
+
+        /// <summary>
+        /// Submits a cancel (ТЗ 6.1-C) to the authoritative backend.
+        /// <paramref name="slotIndex"/> of -1 cancels a construction frame (full
+        /// refund, grid cells freed); 0..8 cancels one production queue slot
+        /// (full refund).
+        /// </summary>
+        MatchCommandRejection TrySubmitCancel(
+            CommandHeader header,
+            EntityId target,
+            int slotIndex);
     }
 }

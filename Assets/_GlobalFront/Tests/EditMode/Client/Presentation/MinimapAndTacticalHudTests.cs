@@ -4169,6 +4169,16 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 BlueprintId blueprint,
                 int gridCellX,
                 int gridCellZ) => Rejection;
+
+            public MatchCommandRejection TrySubmitProduce(
+                CommandHeader header,
+                EntityId factory,
+                BlueprintId blueprint) => Rejection;
+
+            public MatchCommandRejection TrySubmitCancel(
+                CommandHeader header,
+                EntityId target,
+                int slotIndex) => Rejection;
         }
 
         /// <summary>

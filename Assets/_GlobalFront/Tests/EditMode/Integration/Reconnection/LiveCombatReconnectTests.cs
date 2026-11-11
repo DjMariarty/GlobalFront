@@ -809,6 +809,28 @@ namespace GlobalFront.Tests.EditMode.Integration.Reconnection
                     ? MatchCommandRejection.None
                     : MatchCommandRejection.SessionRejected;
             }
+
+            public MatchCommandRejection TrySubmitProduce(
+                CommandHeader header,
+                CoreEntityId factory,
+                BlueprintId blueprint)
+            {
+                var length = CommandWireCodec.EncodeProduce(_buffer, header, factory, blueprint);
+                return _link.SendCommand(_buffer, length)
+                    ? MatchCommandRejection.None
+                    : MatchCommandRejection.SessionRejected;
+            }
+
+            public MatchCommandRejection TrySubmitCancel(
+                CommandHeader header,
+                CoreEntityId target,
+                int slotIndex)
+            {
+                var length = CommandWireCodec.EncodeCancel(_buffer, header, target, slotIndex);
+                return _link.SendCommand(_buffer, length)
+                    ? MatchCommandRejection.None
+                    : MatchCommandRejection.SessionRejected;
+            }
         }
     }
 }

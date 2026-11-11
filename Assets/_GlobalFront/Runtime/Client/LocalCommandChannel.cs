@@ -87,6 +87,20 @@ namespace GlobalFront.Client
             int gridCellZ) =>
             ToRejection(_host.TrySessionBuild(_session, header, builder, blueprint, gridCellX, gridCellZ));
 
+        /// <inheritdoc/>
+        public MatchCommandRejection TrySubmitProduce(
+            CommandHeader header,
+            EntityId factory,
+            BlueprintId blueprint) =>
+            ToRejection(_host.TrySessionProduce(_session, header, factory, blueprint));
+
+        /// <inheritdoc/>
+        public MatchCommandRejection TrySubmitCancel(
+            CommandHeader header,
+            EntityId target,
+            int slotIndex) =>
+            ToRejection(_host.TrySessionCancel(_session, header, target, slotIndex));
+
         /// <summary>
         /// Collapses the session-gated result onto the Phase 2.2 channel
         /// contract: any session-gate refusal surfaces as

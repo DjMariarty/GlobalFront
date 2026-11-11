@@ -2656,6 +2656,26 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 LastEntities = Array.Empty<EntityId>();
                 return MatchCommandRejection.None;
             }
+
+            public MatchCommandRejection TrySubmitProduce(
+                CommandHeader header,
+                EntityId factory,
+                BlueprintId blueprint)
+            {
+                LastHeader = header;
+                LastEntities = Array.Empty<EntityId>();
+                return MatchCommandRejection.None;
+            }
+
+            public MatchCommandRejection TrySubmitCancel(
+                CommandHeader header,
+                EntityId target,
+                int slotIndex)
+            {
+                LastHeader = header;
+                LastEntities = Array.Empty<EntityId>();
+                return MatchCommandRejection.None;
+            }
         }
     }
 }

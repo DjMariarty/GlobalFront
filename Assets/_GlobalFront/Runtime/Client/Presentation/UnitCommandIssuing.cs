@@ -44,7 +44,8 @@ namespace GlobalFront.Client.Presentation
             EntityId builder = default,
             BlueprintId blueprint = default,
             int gridCellX = 0,
-            int gridCellZ = 0)
+            int gridCellZ = 0,
+            int slotIndex = 0)
         {
             _entities = entities;
             _entityCount = entityCount;
@@ -56,6 +57,7 @@ namespace GlobalFront.Client.Presentation
             Blueprint = blueprint;
             GridCellX = gridCellX;
             GridCellZ = gridCellZ;
+            SlotIndex = slotIndex;
         }
 
         /// <summary>Player attribution, sequence and requested tick.</summary>
@@ -81,6 +83,9 @@ namespace GlobalFront.Client.Presentation
 
         /// <summary>Grid cell a build command places at; meaningless otherwise.</summary>
         public int GridCellZ { get; }
+
+        /// <summary>Queue slot a cancel targets (−1 = construction frame); meaningless otherwise.</summary>
+        public int SlotIndex { get; }
 
         /// <summary>The request kind, carried by the header.</summary>
         public GameCommandType Kind => Header.Type;
@@ -192,6 +197,14 @@ namespace GlobalFront.Client.Presentation
                     command.Blueprint,
                     command.GridCellX,
                     command.GridCellZ),
+                GameCommandType.Produce => _channel.TrySubmitProduce(
+                    command.Header,
+                    command.Target,
+                    command.Blueprint),
+                GameCommandType.Cancel => _channel.TrySubmitCancel(
+                    command.Header,
+                    command.Target,
+                    command.SlotIndex),
                 _ => MatchCommandRejection.HeaderRejected,
             };
 

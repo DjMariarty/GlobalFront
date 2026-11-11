@@ -1017,6 +1017,67 @@ namespace GlobalFront.Client.Presentation
             return sequence;
         }
 
+        /// <summary>
+        /// Issues a production order for an explicit factory and blueprint
+        /// (ТЗ 6.1-C). Explicit arguments: the production menu owns the factory
+        /// decision, this method only guarantees the shared per-player sequence.
+        /// </summary>
+        /// <returns>True when a command was handed to the sink.</returns>
+        public bool TryIssueProduce(
+            EntityId factory,
+            BlueprintId blueprint,
+            ulong requestedTick,
+            IUnitCommandSink sink)
+        {
+            if (sink == null || !LocalPlayerId.IsValid || !factory.IsValid || !blueprint.IsValid)
+            {
+                return false;
+            }
+
+            var header = new CommandHeader(
+                LocalPlayerId, NextCommandSequence(), requestedTick, GameCommandType.Produce);
+            sink.Submit(new IssuedCommand(
+                header,
+                Array.Empty<EntityId>(),
+                0,
+                default,
+                factory,
+                default,
+                blueprint: blueprint));
+            return true;
+        }
+
+        /// <summary>
+        /// Issues a cancel for an explicit target and queue slot (ТЗ 6.1-C):
+        /// <paramref name="slotIndex"/> of −1 cancels a construction frame, 0..8
+        /// a production slot.
+        /// </summary>
+        /// <returns>True when a command was handed to the sink.</returns>
+        public bool TryIssueCancel(
+            EntityId target,
+            int slotIndex,
+            ulong requestedTick,
+            IUnitCommandSink sink)
+        {
+            if (sink == null || !LocalPlayerId.IsValid || !target.IsValid ||
+                slotIndex < -1 || slotIndex > 8)
+            {
+                return false;
+            }
+
+            var header = new CommandHeader(
+                LocalPlayerId, NextCommandSequence(), requestedTick, GameCommandType.Cancel);
+            sink.Submit(new IssuedCommand(
+                header,
+                Array.Empty<EntityId>(),
+                0,
+                default,
+                target,
+                default,
+                slotIndex: slotIndex));
+            return true;
+        }
+
         // ------------------------------------------------------------------- picking
 
         /// <summary>

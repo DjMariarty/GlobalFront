@@ -6,6 +6,7 @@ using GlobalFront.Client.UI;
 using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
+using GlobalFront.Core.Economy;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Simulation;
@@ -474,6 +475,7 @@ namespace GlobalFront.Client.Presentation
         private BuildingPlacementController _placementController;
         private BuildingPlacementGhostView _ghostView;
         private BuildMenuPresenter _buildMenu;
+        private ProductionMenuPresenter _productionMenu;
 
         // Components: the runner steps all of these itself.
         private UnitSelectionDriver _selectionDriver;
@@ -625,6 +627,8 @@ namespace GlobalFront.Client.Presentation
         public BuildingPlacementGhostView PlacementGhost => _ghostView;
 
         public BuildMenuPresenter BuildMenu => _buildMenu;
+
+        public ProductionMenuPresenter ProductionMenu => _productionMenu;
 
         public RtsCameraController CameraController => _cameraController;
 
@@ -973,6 +977,25 @@ namespace GlobalFront.Client.Presentation
                     placementBlueprint.DeduceFaction(), LocalCredits);
             }
 
+            // The production menu mirrors the single selected unit: a completed
+            // factory or barracks raises the unit buttons and queue readout, a
+            // building frame raises the construction cancel. The queue state comes
+            // out of the bridge's latest player-state digest.
+            if (_productionMenu != null)
+            {
+                _productionMenu.RequestedTick = requestedTick;
+                ClientUnitState selectedState = default;
+                var hasSingle = _selection.SelectedCount == 1 &&
+                    _world.TryGetSlotState(_selection.GetSelectedSlot(0), out selectedState) &&
+                    selectedState.Owner == _localPlayer && selectedState.Health > 0;
+                PlayerQueueDigestEntry digest = default;
+                var hasDigest = hasSingle &&
+                    ProductionMenuPresenter.FindDigest(_bridge, selectedState.Entity, out digest);
+                _productionMenu.Sync(
+                    hasSingle, selectedState.Entity, selectedState.Blueprint,
+                    selectedState.Health, LocalCredits, hasDigest, digest);
+            }
+
             _overlayBatcher.BuildBatches(_binder, _cameraController.transform.rotation);
             _permanentHud.ManualUpdate(unscaledTimeSeconds);
             _selectionHud.ManualUpdate();
@@ -1207,6 +1230,7 @@ namespace GlobalFront.Client.Presentation
             DestroyWiredComponent(_resourceHud);
             DestroyWiredComponent(_ghostView);
             DestroyWiredComponent(_buildMenu);
+            DestroyWiredComponent(_productionMenu);
             DestroyWiredComponent(_selectionDriver);
             DestroyWiredComponent(_minimapInteraction);
 
@@ -1228,6 +1252,7 @@ namespace GlobalFront.Client.Presentation
             _placementController = null;
             _ghostView = null;
             _buildMenu = null;
+            _productionMenu = null;
             _blueprints = null;
             _selectionDriver = null;
             _minimapInteraction = null;
@@ -1809,6 +1834,7 @@ namespace GlobalFront.Client.Presentation
             BuildResourceEconomyHudCanvas();
             BuildSelectionDriver();
             BuildBuildingPlacement();
+            BuildProductionMenu();
         }
 
         private void ResolveCameraRig()
@@ -1970,6 +1996,22 @@ namespace GlobalFront.Client.Presentation
             _buildMenu.Build();
             _buildMenu.Configure(_blueprints, _placementController);
             _buildMenu.RegisterBlockingRects(_pointerBlocker);
+        }
+
+        /// <summary>
+        /// Wires the production menu (ТЗ 6.1-C): the row of unit buttons and the
+        /// queue readout for a selected factory or barracks, plus the
+        /// construction-cancel button for a selected frame. Commands go through
+        /// the selection controller so the per-player sequence stays shared with
+        /// every other command author.
+        /// </summary>
+        private void BuildProductionMenu()
+        {
+            var go = CreateWiredGameObject("Production Menu");
+            _productionMenu = go.AddComponent<ProductionMenuPresenter>();
+            _productionMenu.Build();
+            _productionMenu.Configure(_blueprints, _selection, _commandSink);
+            _productionMenu.RegisterBlockingRects(_pointerBlocker);
         }
 
         private void BuildSelectionDriver()

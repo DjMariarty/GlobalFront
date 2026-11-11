@@ -820,6 +820,44 @@ namespace GlobalFront.Server
                 _server.TryOrderBuild(header, builder, blueprint, gridCellX, gridCellZ));
         }
 
+        /// <summary>Session-gated production submission (ТЗ 6.1-C). See <see cref="TrySessionBuild"/>:
+        /// the session gate decides attribution first; only a command from a
+        /// connected session whose bound PlayerId equals <c>header.Player</c>
+        /// reaches the unchanged <see cref="MatchServer.TryScheduleProduction"/>.</summary>
+        public SessionCommandResult TrySessionProduce(
+            SessionId session,
+            CommandHeader header,
+            EntityId factory,
+            BlueprintId blueprint)
+        {
+            var rejection = _sessions.ValidateCommand(session, header);
+            if (rejection != SessionRejection.None)
+            {
+                return SessionCommandResult.Rejected(rejection);
+            }
+
+            return SessionCommandResult.FromMatch(
+                _server.TryScheduleProduction(header, factory, blueprint));
+        }
+
+        /// <summary>Session-gated cancel submission (ТЗ 6.1-C). See <see cref="TrySessionBuild"/>:
+        /// slotIndex −1 cancels a construction frame, 0..8 a production slot.</summary>
+        public SessionCommandResult TrySessionCancel(
+            SessionId session,
+            CommandHeader header,
+            EntityId target,
+            int slotIndex)
+        {
+            var rejection = _sessions.ValidateCommand(session, header);
+            if (rejection != SessionRejection.None)
+            {
+                return SessionCommandResult.Rejected(rejection);
+            }
+
+            return SessionCommandResult.FromMatch(
+                _server.TryOrderCancel(header, target, slotIndex));
+        }
+
         /// <summary>
         /// Deterministically executes exactly one authoritative tick in
         /// manual driver mode, running the two-phase host lifecycle. Returns

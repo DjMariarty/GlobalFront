@@ -131,6 +131,48 @@ namespace GlobalFront.Client
                 : MatchCommandRejection.SessionRejected;
         }
 
+        public MatchCommandRejection TrySubmitProduce(
+            CommandHeader header,
+            EntityId factory,
+            BlueprintId blueprint)
+        {
+            if (_endpoint.State != ClientTransportState.Established)
+            {
+                return MatchCommandRejection.SessionRejected;
+            }
+
+            if (!factory.IsValid || blueprint.Value == 0)
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            var length = CommandWireCodec.EncodeProduce(_encodeBuffer, header, factory, blueprint);
+            return _endpoint.TrySendCommand(_encodeBuffer, length)
+                ? MatchCommandRejection.None
+                : MatchCommandRejection.SessionRejected;
+        }
+
+        public MatchCommandRejection TrySubmitCancel(
+            CommandHeader header,
+            EntityId target,
+            int slotIndex)
+        {
+            if (_endpoint.State != ClientTransportState.Established)
+            {
+                return MatchCommandRejection.SessionRejected;
+            }
+
+            if (!target.IsValid || slotIndex < -1 || slotIndex > 8)
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            var length = CommandWireCodec.EncodeCancel(_encodeBuffer, header, target, slotIndex);
+            return _endpoint.TrySendCommand(_encodeBuffer, length)
+                ? MatchCommandRejection.None
+                : MatchCommandRejection.SessionRejected;
+        }
+
         private void OnCommandAck(CommandAckPayload ack) => CommandResultReceived?.Invoke(ack);
 
         private static int SimulationConstantsMaxEntities() =>

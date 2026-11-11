@@ -297,6 +297,18 @@ namespace GlobalFront.Core.Catalog
         /// </summary>
         public static bool IsFactoryOrBarracksBlueprint(ushort blueprintId)
         {
+            return IsFactoryBlueprint(blueprintId) || IsBarracksBlueprint(blueprintId);
+        }
+
+        /// <summary>
+        /// True for the canonical War Factory rows — the building role the
+        /// production menu (ТЗ 6.1-C) keys its vehicle buttons off. The
+        /// server does not yet match a produced unit's category to the
+        /// building's role; the client filters on its own, this is the
+        /// discriminator for which building is which.
+        /// </summary>
+        public static bool IsFactoryBlueprint(ushort blueprintId)
+        {
             for (var index = 0; index < FactoryIds.Length; index++)
             {
                 if (FactoryIds[index] == blueprintId)
@@ -305,6 +317,16 @@ namespace GlobalFront.Core.Catalog
                 }
             }
 
+            return false;
+        }
+
+        /// <summary>
+        /// True for the canonical Barracks rows — the building role the
+        /// production menu (ТЗ 6.1-C) keys its infantry buttons off. Same
+        /// canonical-ids rule as <see cref="IsFactoryBlueprint"/>.
+        /// </summary>
+        public static bool IsBarracksBlueprint(ushort blueprintId)
+        {
             for (var index = 0; index < BarracksIds.Length; index++)
             {
                 if (BarracksIds[index] == blueprintId)
