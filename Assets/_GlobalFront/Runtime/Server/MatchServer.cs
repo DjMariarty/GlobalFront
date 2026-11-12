@@ -2647,6 +2647,21 @@ namespace GlobalFront.Server
                     continue;
                 }
 
+                // Buildings are stationary by construction: every catalog row is
+                // validated to carry SpeedMmPerTick = 0 unless it is a mobile unit
+                // (N-02). A move order must therefore never arm a target on one —
+                // the movement phase would ask PlanarMovement.StepTowards for a
+                // zero-length stride, which it refuses by throwing. That throw happens
+                // every tick, and MoveUnits sits BEFORE construction, production and
+                // combat, so it did not merely spam the log: it removed those phases
+                // from every tick and froze the match (ТЗ 6.1-D live playtest).
+                // Skipping the unit keeps a mixed selection playable: the mobile half
+                // marches, the building stays where it is.
+                if (record.SpeedMmPerTick <= 0)
+                {
+                    continue;
+                }
+
                 record.HasMoveTarget = true;
                 record.MoveTarget = slot.Destination;
                 record.Combat.ClearTarget();
@@ -2763,6 +2778,16 @@ namespace GlobalFront.Server
                     // faster; the calculator keeps the step positive.
                     stepSpeed = HordeBonusCalculator.ApplyToSpeed(
                         unit.SpeedMmPerTick, unit.HordeNeighborCount);
+                }
+
+                if (stepSpeed <= 0)
+                {
+                    // Defence in depth for the invariant above: no record may reach
+                    // PlanarMovement with a non-positive stride, whatever armed its
+                    // target. The stale target is released instead of thrown, because
+                    // one immobile unit must never be able to abort the tick.
+                    unit.HasMoveTarget = false;
+                    continue;
                 }
 
                 unit.Position = PlanarMovement.StepTowards(

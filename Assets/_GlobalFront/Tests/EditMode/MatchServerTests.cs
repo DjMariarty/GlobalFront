@@ -46,6 +46,89 @@ namespace GlobalFront.Tests.EditMode
         }
 
         [Test]
+        public void MoveCommand_OnStationaryBuilding_IsIgnoredWithoutBreakingTheTick()
+        {
+            // The live-playtest failure of ТЗ 6.1-D: a right-click with a building
+            // selected armed a move target on a unit whose SpeedMmPerTick is 0
+            // (catalog buildings are stationary by definition). MoveUnits then asked
+            // PlanarMovement.StepTowards for a zero-length stride, which it refuses
+            // with ArgumentOutOfRangeException — every tick, forever. MoveUnits runs
+            // BEFORE construction, production and combat, so the throw did not just
+            // spam the console: it cut those phases out of every tick and froze the
+            // match. A stationary unit must simply not accept a move target.
+            // A zero-speed spec is legal only through the match roster (N-02):
+            // SpawnUnit is the mobile-unit convenience and refuses it. This is
+            // exactly how the catalog buildings of the RTS slice are created.
+            var server = new MatchServer();
+            var entities = server.InitializeMatch(new MatchConfig(
+                StandardStats,
+                new UnitSpawnSpec[]
+                {
+                    new UnitSpawnSpec(
+                        new PlayerId(1), new WorldPointMm(0, 0), 0, false, UnitKinds.BaseStructure),
+                    new UnitSpawnSpec(
+                        new PlayerId(2), new WorldPointMm(100_000, 0), 500, false),
+                }));
+            var building = entities[0];
+
+            Assert.That(
+                server.TryEnqueueMove(
+                    new CommandHeader(new PlayerId(1), 1, 1, GameCommandType.Move),
+                    Entities(building.Value),
+                    new WorldPointMm(30000, 0),
+                    new FormationSpec(1, 2000, CardinalFacing.North)),
+                Is.EqualTo(MatchCommandRejection.None),
+                "the order itself is legal — it is the unit that cannot move");
+
+            Assert.DoesNotThrow(() => server.ExecuteTicks(20), "a zero-speed unit must never reach the stride");
+
+            Assert.That(server.TryGetUnit(building, out var snapshot), Is.True);
+            Assert.That(snapshot.Position, Is.EqualTo(new WorldPointMm(0, 0)));
+            Assert.That(snapshot.HasMoveTarget, Is.False);
+        }
+
+        [Test]
+        public void MoveCommand_OnMixedSelection_MovesMobileUnitsAndLeavesTheBuilding()
+        {
+            // A box selection that catches a building must not cost the player the
+            // move order for the tanks in it: immobile units are skipped, the rest
+            // march.
+            var server = new MatchServer();
+            var entities = server.InitializeMatch(new MatchConfig(
+                StandardStats,
+                new UnitSpawnSpec[]
+                {
+                    new UnitSpawnSpec(
+                        new PlayerId(1), new WorldPointMm(0, 0), 500, false),
+                    new UnitSpawnSpec(
+                        new PlayerId(1), new WorldPointMm(4000, 0), 0, false, UnitKinds.BaseStructure),
+                    new UnitSpawnSpec(
+                        new PlayerId(2), new WorldPointMm(100_000, 0), 500, false),
+                }));
+            var tank = entities[0];
+            var building = entities[1];
+
+            Assert.That(
+                server.TryEnqueueMove(
+                    new CommandHeader(new PlayerId(1), 1, 1, GameCommandType.Move),
+                    Entities(tank.Value, building.Value),
+                    new WorldPointMm(30000, 0),
+                    new FormationSpec(2, 4000, CardinalFacing.North)),
+                Is.EqualTo(MatchCommandRejection.None));
+
+            Assert.DoesNotThrow(() => server.ExecuteTicks(20));
+
+            Assert.That(server.TryGetUnit(tank, out var tankSnapshot), Is.True);
+            Assert.That(
+                tankSnapshot.Position.X, Is.GreaterThan(0),
+                "the mobile half of the selection must still march");
+
+            Assert.That(server.TryGetUnit(building, out var buildingSnapshot), Is.True);
+            Assert.That(buildingSnapshot.Position, Is.EqualTo(new WorldPointMm(4000, 0)));
+            Assert.That(buildingSnapshot.HasMoveTarget, Is.False);
+        }
+
+        [Test]
         public void ScheduledCommand_WaitsUntilRequestedTick()
         {
             var server = new MatchServer();
