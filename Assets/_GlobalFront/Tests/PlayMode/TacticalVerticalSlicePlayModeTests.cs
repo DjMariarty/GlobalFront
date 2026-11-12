@@ -945,17 +945,45 @@ namespace GlobalFront.Tests.PlayMode
         }
 
         /// <summary>
-        /// Selects one living local unit of each Phase 3 archetype: the first through
-        /// <see cref="UnitSelectionController.SelectSingle"/>, the rest through
-        /// <see cref="UnitSelectionController.AddSelected"/>.
+        /// Selects one living local unit of each archetype the slice actually put on the
+        /// field: the first through <see cref="UnitSelectionController.SelectSingle"/>, the
+        /// rest through <see cref="UnitSelectionController.AddSelected"/>.
+        ///
+        /// The roster is the slice's, not the catalog's. <c>KindAtOrdinal</c> spawns
+        /// Scout/Tank/BaseStructure, while <see cref="UnitKinds"/> also carries the economy
+        /// and production archetypes added in later phases — so walking
+        /// <c>UnitKinds.Count</c> demanded a living unit of kinds this slice never creates
+        /// and started failing the moment the catalog grew. Walking the kinds the world
+        /// holds keeps the assertion at "every archetype on the field is selectable" and
+        /// needs no edit when the roster changes.
         /// </summary>
         /// <returns>How many units the selection now holds.</returns>
         private static int SelectOneLocalUnitOfEachKind(TacticalVerticalSliceRunner runner)
         {
-            var selected = 0;
-            for (var kind = UnitKinds.Scout; kind < UnitKinds.Count; kind++)
+            var kinds = new List<byte>();
+            var world = runner.World;
+            for (var slot = 0; slot < world.Capacity; slot++)
             {
-                var entity = FindLocalUnitOfKind(runner, (byte)kind, out var slot);
+                if (!world.TryGetSlotState(slot, out var state) ||
+                    !state.IsLive ||
+                    state.Owner != runner.LocalPlayer)
+                {
+                    continue;
+                }
+
+                if (!kinds.Contains(state.UnitKind))
+                {
+                    kinds.Add(state.UnitKind);
+                }
+            }
+
+            Assert.That(kinds.Count, Is.GreaterThan(0),
+                "the slice must have spawned a local army before it can be selected");
+
+            var selected = 0;
+            for (var index = 0; index < kinds.Count; index++)
+            {
+                var entity = FindLocalUnitOfKind(runner, kinds[index], out var slot);
                 if (selected == 0)
                 {
                     runner.Selection.SelectSingle(entity, slot);
