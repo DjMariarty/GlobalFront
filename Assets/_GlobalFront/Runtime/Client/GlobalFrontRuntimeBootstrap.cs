@@ -1,5 +1,6 @@
 using System;
 using GlobalFront.Client.Presentation;
+using GlobalFront.DedicatedServer;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -138,11 +139,24 @@ namespace GlobalFront.Client
         /// <param name="host">Server host name or address.</param>
         /// <param name="port">Server UDP port.</param>
         /// <param name="createVisuals">Build the battlefield and unit meshes.</param>
+        /// <param name="rosterMode">
+        /// The roster the server provisions for this match. The client never
+        /// simulates it, but it does plan from it: the slice warms its view pool
+        /// inside <see cref="TacticalVerticalSliceRunner.InitializeDedicatedClient"/>,
+        /// and <see cref="MatchRosterMode.RtsStartingBase"/> is what makes that
+        /// warm-up cover the archetypes the starting roster does not carry yet —
+        /// the buildings the player raises in play and the units a factory queues.
+        /// Passing <see cref="MatchRosterMode.PrototypeArmies"/> here for an RTS
+        /// match leaves those kinds with zero views, and the first Supply Center
+        /// the player places is refused by the pool and stays invisible (OD-26
+        /// forbids the mid-combat <c>Instantiate</c> that would have rescued it).
+        /// </param>
         /// <returns>The running slice.</returns>
         public static TacticalVerticalSliceRunner ActivateDedicatedClient(
             string host,
             int port,
-            bool createVisuals = true)
+            bool createVisuals = true,
+            MatchRosterMode rosterMode = MatchRosterMode.PrototypeArmies)
         {
             DestroyExistingSlice();
             DisposeDedicatedSession();
@@ -150,6 +164,13 @@ namespace GlobalFront.Client
 
             var root = new GameObject(TacticalSliceRootName);
             var runner = root.AddComponent<TacticalVerticalSliceRunner>();
+
+            // Before InitializeDedicatedClient, not after: that call builds the
+            // interface, and BuildInterface warms the view pool from this property.
+            // Set it afterwards and the pool is sized for the wrong roster — which
+            // is exactly how the playable RTS client ended up with no views at all
+            // for the archetypes its starting roster does not contain.
+            runner.RosterMode = rosterMode;
 
             var session = new RemoteSliceSession();
             _dedicatedSession = session;

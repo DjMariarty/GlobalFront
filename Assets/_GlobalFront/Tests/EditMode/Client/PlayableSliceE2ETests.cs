@@ -333,6 +333,170 @@ namespace GlobalFront.Tests.EditMode.Client
             }
         }
 
+        [Test]
+        public void PlayableSlice_PlacementCancelsWhenTheSelectionChanges()
+        {
+            // The live-playtest trap: the ghost follows the mouse, and a left click
+            // anywhere on open ground CONFIRMS the building. The mode therefore
+            // belongs to the builder that started it — selecting something else
+            // ends it before a stray click can spend money.
+            var runner = CreatePlayableSlice();
+            var (builderEntity, builderSlot) = FindLocalUnit(runner, BuilderBlueprint);
+            runner.Selection.AddSelected(builderEntity, builderSlot);
+            runner.StepPresentationFrame(0.016f, 1.0);
+
+            Assert.That(runner.BuildMenu.TryStartPlacementBySlot(0), Is.True);
+            Assert.That(runner.PlacementController.IsPlacing, Is.True);
+
+            var (hqEntity, hqSlot) = FindLocalUnit(runner, HqBlueprint);
+            runner.Selection.ClearSelection();
+            runner.Selection.AddSelected(hqEntity, hqSlot);
+            runner.StepPresentationFrame(0.016f, 2.0);
+
+            Assert.That(runner.PlacementController.IsPlacing, Is.False,
+                "selecting a different unit ends the placement mode");
+            Assert.That(runner.BuildMenu.IsVisible, Is.False,
+                "the HQ is not a builder, so the build menu hides with the mode");
+        }
+
+        [Test]
+        public void PlayableSlice_DedicatedPath_BuildOrderReplicatesTheSiteToTheClient()
+        {
+            // The full dedicated-path loop the live playtest drives: the client's
+            // own selection issues a Build over the network channel, the server
+            // raises the construction frame, and the frame must REPLICATE back —
+            // the second live-playtest report said the placed building never
+            // appeared, so the site's journey to the client world is asserted here
+            // end to end.
+            var pipe = new VirtualNetworkPipe(new ImpairmentProfile());
+            var clock = new VirtualTransportClock();
+            var serverAddress = pipe.CreateEndpoint();
+            var serverCarrier = OwnDatagramCarrier.CreateServer(pipe, serverAddress, clock);
+
+            var serverObject = new GameObject("PlayableSliceE2ETests_Server");
+            _created.Add(serverObject);
+            var serverRunner = serverObject.AddComponent<DedicatedServerRunner>();
+            serverRunner.RosterMode = MatchRosterMode.RtsStartingBase;
+            serverRunner.Initialize(serverCarrier, clock);
+
+            var client = new RemoteSliceSession(
+                OwnDatagramCarrier.CreateClient(pipe, pipe.CreateEndpoint(), serverAddress, clock), clock);
+            var clientObject = new GameObject("PlayableSliceE2ETests_Client");
+            _created.Add(clientObject);
+            var clientRunner = clientObject.AddComponent<TacticalVerticalSliceRunner>();
+            try
+            {
+                client.Connect("virtual", 0);
+                clientRunner.InitializeDedicatedClient(client, createVisuals: false, autoStartRealTime: false);
+
+                Assert.That(
+                    PumpUntil(serverRunner, pipe, clock, () => client.IsConnected,
+                        "the client must reach the server", client, client.Bridge), Is.True);
+
+                var host = serverRunner.Host;
+                var opponentSession = host.CreateSession(host.CreateConnectionHandle());
+                Assert.That(
+                    host.TryJoinMatch(opponentSession, serverRunner.Match, out var opponent),
+                    Is.EqualTo(JoinResult.Assigned));
+                Assert.That(
+                    host.TryStartSessionMatch(
+                        serverRunner.Match,
+                        DedicatedServerRunner.BuildRtsStartingRoster(
+                            new[] { client.Endpoint.Player, opponent }, factions: null,
+                            MatchTopologyMode.Skirmish1v1),
+                        out _),
+                    Is.True);
+
+                Assert.That(
+                    PumpUntil(
+                        serverRunner, pipe, clock,
+                        () => serverRunner.IsMatchActive &&
+                              serverRunner.Host.UnitCount == 4 &&
+                              client.World.LiveCount == 2 &&
+                              clientRunner.CurrentTick > 0,
+                        "the RTS roster must provision and replicate own units to the client",
+                        client, client.Bridge), Is.True);
+
+                // Select the builder in the CLIENT's world and order the barracks
+                // through the client's own sink (NetworkCommandChannel underneath).
+                var (builderEntity, builderSlot) = FindUnitInWorld(
+                    client.World, client.Endpoint.Player, BuilderBlueprint);
+                Assert.That(builderEntity.IsValid, Is.True);
+                clientRunner.Selection.AddSelected(builderEntity, builderSlot);
+
+                var buildTick = clientRunner.CurrentTick + 1ul + 20ul;
+                Assert.That(
+                    clientRunner.Selection.TryIssueBuild(
+                        builderEntity, BarracksBlueprint, -100, 0, buildTick, clientRunner.CommandSink),
+                    Is.True);
+
+                Assert.That(
+                    PumpUntil(
+                        serverRunner, pipe, clock,
+                        () => serverRunner.Host.Server.Construction.Count == 1 &&
+                              FindUnitInWorld(client.World, client.Endpoint.Player, BarracksBlueprint)
+                                  .entity.IsValid,
+                        "the ordered barracks frame must exist on the server AND replicate to the client",
+                        client, client.Bridge), Is.True);
+
+                var siteEntityId = serverRunner.Host.Server.Construction.GetAt(0).BuildingEntityId;
+                Assert.That(
+                    FindServerSnapshot(serverRunner.Host.Server, new EntityId(siteEntityId)).BlueprintId,
+                    Is.EqualTo(BarracksBlueprint.Value));
+            }
+            finally
+            {
+                client.Dispose();
+                serverRunner.Shutdown();
+            }
+        }
+
+        [Test]
+        public void PlayableSlice_DedicatedClientWarmsBuildableKindsFromTheRosterMode()
+        {
+            // The live-playtest regression (ТЗ 6.1-D): the bootstrap warmed the
+            // client's view pool while the runner still reported PrototypeArmies,
+            // so the warm-up floor that covers buildable kinds never ran, the pool
+            // owned zero views of unit kind 5 (Supply Center), and the first depot
+            // the player placed was refused and stayed un-presented. The roster
+            // mode therefore has to reach the runner BEFORE its interface — and
+            // the pool warm-up inside it — is built.
+            //
+            // The default mode is asserted first, because the guard is only worth
+            // having if it is load-bearing: a client that plans as a prototype army
+            // must NOT own views for a kind its starting roster never carried. That
+            // pool logs one refusal; it is the warning this test exists to keep out
+            // of an RTS match.
+            var prototyping = GlobalFrontRuntimeBootstrap.ActivateDedicatedClient(
+                "127.0.0.1", 7777, createVisuals: false);
+            _runners.Add(prototyping);
+            Assert.That(prototyping.RosterMode, Is.EqualTo(MatchRosterMode.PrototypeArmies),
+                "the activation's default must stay the legacy prototype roster");
+            Assert.That(
+                prototyping.ViewPool.TryAcquire(UnitKinds.SupplyCenter, out _), Is.False,
+                "a prototype-army client has no reason to warm RTS building views");
+
+            // Re-arming replaces the previous slice, exactly as the menu path does.
+            var runner = GlobalFrontRuntimeBootstrap.ActivateDedicatedClient(
+                "127.0.0.1", 7777, createVisuals: false, rosterMode: MatchRosterMode.RtsStartingBase);
+            _runners.Add(runner);
+            Assert.That(runner.RosterMode, Is.EqualTo(MatchRosterMode.RtsStartingBase),
+                "the activation must hand the roster mode to the runner, not only to the server");
+
+            // Supply Center and Harvester are the archetypes the starting base
+            // never carries: one is raised from the build menu, the other produced.
+            var buildableKinds = new[] { UnitKinds.SupplyCenter, UnitKinds.Harvester };
+            for (var index = 0; index < buildableKinds.Length; index++)
+            {
+                var kind = buildableKinds[index];
+                Assert.That(
+                    runner.ViewPool.TryAcquire(kind, out var view), Is.True,
+                    $"unit kind {kind} must have a warmed view before the first baseline arrives");
+                Assert.That(view, Is.Not.Null);
+                Assert.That(runner.ViewPool.Release(view), Is.True);
+            }
+        }
+
         // ---------------------------------------------------------------- helpers
 
         private GameObject Root()
@@ -389,7 +553,8 @@ namespace GlobalFront.Tests.EditMode.Client
             VirtualTransportClock clock,
             Func<bool> condition,
             string message,
-            RemoteSliceSession session)
+            RemoteSliceSession session,
+            ClientTransportReplicationBridge clientBridge = null)
         {
             for (var elapsed = 0; elapsed < 15_000 && !condition(); elapsed += 10)
             {
@@ -397,6 +562,7 @@ namespace GlobalFront.Tests.EditMode.Client
                 clock.Advance(10);
                 serverRunner.Update();
                 session?.Pump(clock.NowMs);
+                clientBridge?.Pump(clock.NowMs);
             }
 
             if (!condition())
@@ -408,6 +574,22 @@ namespace GlobalFront.Tests.EditMode.Client
             }
 
             return true;
+        }
+
+        private static ServerUnitSnapshot FindServerSnapshot(MatchServer server, EntityId entity)
+        {
+            var snapshots = new ServerUnitSnapshot[SimulationConstants.MaxUnitsPerMatch];
+            var count = server.CopySnapshots(snapshots);
+            for (var index = 0; index < count; index++)
+            {
+                if (snapshots[index].Entity == entity)
+                {
+                    return snapshots[index];
+                }
+            }
+
+            Assert.Fail($"no server snapshot for entity {entity.Value}");
+            return default;
         }
 
         private static ServerUnitSnapshot FindSnapshot(
@@ -437,23 +619,6 @@ namespace GlobalFront.Tests.EditMode.Client
         {
             Assert.That(_catalog.TryGet(blueprint.Value, out var definition), Is.True);
             return definition.Stats.MaximumHealth;
-        }
-
-        private static ServerUnitSnapshot FindServerSnapshot(
-            MatchServer server, EntityId entity)
-        {
-            var snapshots = new ServerUnitSnapshot[SimulationConstants.MaxUnitsPerMatch];
-            var count = server.CopySnapshots(snapshots);
-            for (var index = 0; index < count; index++)
-            {
-                if (snapshots[index].Entity == entity)
-                {
-                    return snapshots[index];
-                }
-            }
-
-            Assert.Fail($"no server snapshot for entity {entity.Value}");
-            return default;
         }
 
         private static int CountServerUnitsOfBlueprint(

@@ -52,8 +52,6 @@ namespace GlobalFront.Client
         private static readonly CombatStats PlaytestCombatStats =
             new CombatStats(UnitCatalog.PrototypeMaximumHealth, damage: 16, rangeMm: 7000, cooldownTicks: 10);
 
-        private static bool _pendingHandled;
-
         private DedicatedServerRunner _server;
         private GameObject _serverObject;
         private TacticalVerticalSliceRunner _runner;
@@ -65,14 +63,13 @@ namespace GlobalFront.Client
         private static void LaunchIfRequested()
         {
 #if UNITY_EDITOR
-            if (_pendingHandled)
-            {
-                return;
-            }
-
+            // No static "already handled" latch: this project disables the play-mode
+            // domain reload (Enter Play Mode Options), so a static field would
+            // survive from the PREVIOUS play session and silently skip this one —
+            // the exact failure the first live click test hit. Each SessionState
+            // flag consumes itself instead, and CreateBootstrap refuses duplicates.
             if (UnityEditor.SessionState.GetBool(PendingSessionKey, false))
             {
-                _pendingHandled = true;
                 UnityEditor.SessionState.SetBool(PendingSessionKey, false);
                 CreateBootstrap(playableRts: false);
                 return;
@@ -80,7 +77,6 @@ namespace GlobalFront.Client
 
             if (UnityEditor.SessionState.GetBool(PlayablePendingSessionKey, false))
             {
-                _pendingHandled = true;
                 UnityEditor.SessionState.SetBool(PlayablePendingSessionKey, false);
                 CreateBootstrap(playableRts: true);
             }
@@ -193,8 +189,29 @@ namespace GlobalFront.Client
                     return;
                 }
 
+                // The roster the server will provision decides how the client's
+                // view pool is warmed, so it travels with the activation rather
+                // than being set afterwards: the pool is planned during
+                // InitializeDedicatedClient, before this call returns.
                 _runner = GlobalFrontRuntimeBootstrap.ActivateDedicatedClient(
-                    "127.0.0.1", carrier.LocalPort, createVisuals: true);
+                    "127.0.0.1",
+                    carrier.LocalPort,
+                    createVisuals: true,
+                    rosterMode: _playableRts
+                        ? MatchRosterMode.RtsStartingBase
+                        : MatchRosterMode.PrototypeArmies);
+
+                if (_playableRts)
+                {
+                    // Safety net for the build/produce loop (ТЗ 6.1-D). The warm-up
+                    // sizes the pool for the starting base plus a per-archetype
+                    // floor, and this is the playtest harness, not a ranked match:
+                    // a player who raises more buildings than the floor allows
+                    // should get one grown block, not an invisible building. OD-26
+                    // stays intact where it matters — the 402-unit match and every
+                    // shipped client path keep growth off.
+                    _runner.ViewPool.AllowCombatGrowth = true;
+                }
                 _deadline = Time.realtimeSinceStartup + ClientConnectTimeoutSeconds;
                 Debug.Log($"[GlobalFront] playtest server listening on UDP {carrier.LocalPort}; connecting the local client...");
             }
