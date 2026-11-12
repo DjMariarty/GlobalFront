@@ -523,6 +523,7 @@ namespace GlobalFront.Client.Presentation
         private UnitOverlayRenderPass.OverlayChunkBuffers[] _barChunks;
 
         // Match identity and roster, resolved once at initialization.
+        private MatchRosterMode _rosterMode = MatchRosterMode.PrototypeArmies;
         private MatchId _match;
         private SessionId _localSession;
         private SessionId _enemySession;
@@ -552,12 +553,39 @@ namespace GlobalFront.Client.Presentation
         public SliceNetworkMode NetworkMode { get; private set; } = SliceNetworkMode.LocalLoopback;
 
         /// <summary>
-        /// Which starting roster the loopback host provisions (ТЗ 6.1-D). Set
-        /// before <see cref="Initialize"/> — the same set-before-initialize
-        /// contract the dedicated server runner keeps. <c>RtsStartingBase</c>
-        /// plays the real RTS match: faction HQ, builder, starting cash.
+        /// Which starting roster this slice plays (ТЗ 6.1-D): for the loopback
+        /// host it decides what gets provisioned, and for a dedicated client it
+        /// decides how the view pool is planned. <c>RtsStartingBase</c> plays the
+        /// real RTS match: faction HQ, builder, starting cash.
+        ///
+        /// Enforced set-before-initialize. This is not a style rule: the warm-up inside
+        /// <see cref="Initialize"/> and <see cref="InitializeDedicatedClient"/> reads
+        /// this value to decide whether to pre-create views for the archetypes the
+        /// starting roster does not carry yet (buildings from the build menu). Setting
+        /// it afterwards succeeded silently and left the pool empty for unit kind 5,
+        /// so the first Supply Center the player placed was refused by OD-26 and
+        /// stayed invisible — the live-playtest report of ТЗ 6.1-D.
         /// </summary>
-        public MatchRosterMode RosterMode { get; set; } = MatchRosterMode.PrototypeArmies;
+        /// <exception cref="InvalidOperationException">
+        /// The slice is already initialized: the pool was planned from the previous
+        /// value and cannot be re-planned without a <see cref="Shutdown"/>.
+        /// </exception>
+        public MatchRosterMode RosterMode
+        {
+            get => _rosterMode;
+            set
+            {
+                if (_isInitialized)
+                {
+                    throw new InvalidOperationException(
+                        $"{nameof(RosterMode)} must be set before {nameof(Initialize)} or " +
+                        $"{nameof(InitializeDedicatedClient)}: the view pool is planned from it. " +
+                        $"Call {nameof(Shutdown)} first to re-arm the slice with another roster.");
+                }
+
+                _rosterMode = value;
+            }
+        }
 
         /// <summary>Remote session in <see cref="SliceNetworkMode.DedicatedClient"/>, otherwise null.</summary>
         public RemoteSliceSession RemoteSession => _remoteSession;

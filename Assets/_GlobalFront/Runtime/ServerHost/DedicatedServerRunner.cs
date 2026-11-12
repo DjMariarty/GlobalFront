@@ -98,16 +98,40 @@ namespace GlobalFront.DedicatedServer
         /// </summary>
         private PlayerStateSyncEmitter _stateSyncEmitter;
 
+        private MatchRosterMode _rosterMode = MatchRosterMode.PrototypeArmies;
+
         /// <summary>
         /// N-02 (ТЗ 6.0-C): the match layout's roster mode. The legacy
         /// <see cref="MatchRosterMode.PrototypeArmies"/> keeps the Phase 1–4
         /// six-unit prototype armies (the dozens of existing tests and the
         /// PlayMode slices); <see cref="MatchRosterMode.RtsStartingBase"/>
         /// provisions each player a real faction HQ, a builder and starting
-        /// cash for the Phase 6 vertical slice. Set before
-        /// <see cref="Initialize"/>, like <see cref="TopologyMode"/>.
+        /// cash for the Phase 6 vertical slice.
+        ///
+        /// Enforced set-before-initialize, like <see cref="TopologyMode"/>: the roster
+        /// is consumed when the host is created, so a later write succeeded silently
+        /// and changed nothing — the server kept provisioning the old roster while the
+        /// caller believed otherwise.
         /// </summary>
-        public MatchRosterMode RosterMode { get; set; } = MatchRosterMode.PrototypeArmies;
+        /// <exception cref="InvalidOperationException">
+        /// The host already exists (<see cref="Initialize"/> ran): the roster for this
+        /// match is fixed. Re-initialize the component to change it.
+        /// </exception>
+        public MatchRosterMode RosterMode
+        {
+            get => _rosterMode;
+            set
+            {
+                if (_host != null)
+                {
+                    throw new InvalidOperationException(
+                        $"{nameof(RosterMode)} must be set before {nameof(Initialize)}: the roster " +
+                        "is consumed when the host is created.");
+                }
+
+                _rosterMode = value;
+            }
+        }
 
         /// <summary>
         /// N-02: the lobby's faction per player slot (indexed by slot, the

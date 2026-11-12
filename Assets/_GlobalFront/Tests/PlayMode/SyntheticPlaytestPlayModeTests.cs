@@ -173,6 +173,20 @@ namespace GlobalFront.Tests.PlayMode
                 "the dedicated client runner must start over real UDP");
 
             _sliceRoot = _sliceRunner.gameObject;
+
+            // The client's warm-up plans from the first baseline, and the first baseline
+            // carries only what the player can see: Fog of War hides the entire enemy
+            // army until contact, so planning on it provisions half the Scouts and Tanks
+            // the match actually holds. The moment the enemy line appears the pool has
+            // nothing to hand out and OD-26 refuses the mid-combat Instantiate, which is
+            // the `unit kind 1 exhausted its warm-up` warning this harness used to print.
+            // The harness knows the roster it just asked the server to provision, so it
+            // hands the client that budget up front. A networked client cannot know it
+            // yet: the roster digest has to travel on the wire, which is Phase 6.2 work.
+            _sliceRunner.ViewPool.Warmup(UnitKinds.Scout, CombatUnitsPerPlayer);
+            _sliceRunner.ViewPool.Warmup(UnitKinds.Tank, CombatUnitsPerPlayer);
+            _sliceRunner.ViewPool.Warmup(UnitKinds.BaseStructure, 2);
+
             var sessionA = _sliceRunner.RemoteSession;
             Assert.That(sessionA, Is.Not.Null);
             _sessions.Add(sessionA);
@@ -537,6 +551,17 @@ namespace GlobalFront.Tests.PlayMode
                 selectedSquadHealthAtClash,
                 _server.TransportHost.Metrics);
             WriteMetrics(metrics);
+
+            // Asserted before the scoped-GC gate on purpose. That gate is red in this
+            // repository for a documented harness reason (Artifacts/Playtest/
+            // gc_alloc_callstacks.txt: the Test Runner's own LogScope allocates inside
+            // the measured frame, and the committed metrics have carried 4 blocks since
+            // 2026-11-05), so a check placed behind it would never run.
+            Assert.That(_sliceRunner.ViewPool.RejectedCount, Is.Zero,
+                "no unit may be refused by the view pool once the roster is planned up front");
+            Assert.That(_sliceRunner.ViewPool.GrowCount, Is.Zero,
+                "the warm-up must cover the whole roster, fog-hidden half included");
+            Assert.That(_sliceRunner.Binder.UnpresentedCount, Is.Zero);
 
             Assert.That(scopedBlocks, Is.Zero,
                 "the network/replication/telemetry pump must not allocate GC blocks");

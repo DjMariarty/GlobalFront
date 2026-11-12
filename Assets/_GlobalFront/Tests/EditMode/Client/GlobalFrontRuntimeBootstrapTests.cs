@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using GlobalFront.Client;
 using GlobalFront.Client.Presentation;
+using GlobalFront.DedicatedServer;
 using GlobalFront.Server.Transport;
 using NUnit.Framework;
 using UnityEngine;
@@ -181,6 +182,31 @@ namespace GlobalFront.Tests.EditMode.Client
             Assert.That(GameObject.Find("[GlobalFront Prototype World]"), Is.Null);
             Assert.That(Object.FindAnyObjectByType<PrototypeRtsController>(), Is.Null);
             Assert.That(Object.FindAnyObjectByType<PrototypeHud>(), Is.Null);
+        }
+
+        [Test]
+        public void ActivateDedicatedClient_RosterModeAfterInitialize_Throws()
+        {
+            // The contract that the 6.1-D playtest bug broke. The roster mode decides
+            // the view-pool plan, and that plan is made during initialization, so a
+            // late write has to fail loudly instead of arming a client that owns no
+            // views for the archetypes its roster will raise.
+            var runner = GlobalFrontRuntimeBootstrap.ActivateDedicatedClient(
+                "127.0.0.1",
+                7777,
+                createVisuals: false,
+                rosterMode: MatchRosterMode.RtsStartingBase);
+            _runners.Add(runner);
+
+            Assert.That(runner.RosterMode, Is.EqualTo(MatchRosterMode.RtsStartingBase));
+            Assert.That(
+                () => runner.RosterMode = MatchRosterMode.PrototypeArmies,
+                Throws.InvalidOperationException,
+                "a roster change after the warm-up cannot re-plan the pool and must not pass silently");
+            Assert.That(
+                runner.RosterMode,
+                Is.EqualTo(MatchRosterMode.RtsStartingBase),
+                "the refused write must leave the planned roster untouched");
         }
 
         [Test]

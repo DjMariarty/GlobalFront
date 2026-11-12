@@ -48,6 +48,25 @@ namespace GlobalFront.Tests.EditMode
         }
 
         [Test]
+        public void RosterMode_InheritsPrototypeDefault_AndRefusesAChangeAfterInitialize()
+        {
+            // The roster is consumed when the host is created (match creation, HQ and
+            // builder provisioning). Writing it afterwards used to succeed and change
+            // nothing, which is the same silent-contract failure that left the RTS
+            // client's view pool empty in the 6.1-D playtest.
+            Assert.That(_runner.RosterMode, Is.EqualTo(MatchRosterMode.PrototypeArmies));
+
+            _runner.RosterMode = MatchRosterMode.RtsStartingBase;
+            _runner.Initialize(_carrier, _clock);
+
+            Assert.That(
+                () => _runner.RosterMode = MatchRosterMode.PrototypeArmies,
+                Throws.InvalidOperationException,
+                "the roster for this match is already fixed by Initialize");
+            Assert.That(_runner.RosterMode, Is.EqualTo(MatchRosterMode.RtsStartingBase));
+        }
+
+        [Test]
         public void Initialize_StartsTransportRealTimeAndAnAutoJoinMatch()
         {
             _runner.Initialize(_carrier, _clock);
