@@ -8,7 +8,9 @@
         "GlobalFront.Server",
         "GlobalFront.ServerHost",
         "GlobalFront.Client",
-        "UnityEngine.UI"
+        "UnityEngine.UI",
+        "Unity.InputSystem",
+        "Unity.InputSystem.TestFramework"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
