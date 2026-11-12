@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Placement;
 using GlobalFront.Client.Replication;
@@ -11,6 +12,7 @@ using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Simulation;
 using GlobalFront.Core.Snapshot;
+using GlobalFront.Core.Structures;
 using GlobalFront.DedicatedServer;
 using GlobalFront.Server;
 using GlobalFront.Server.Replication;
@@ -1728,12 +1730,11 @@ namespace GlobalFront.Client.Presentation
 
         private void BuildPresentation()
         {
-            _catalog = CreateSliceCatalog();
-
-            // The placement mode and the build menu read the authoritative blueprint
-            // table (footprints, costs, factions), not the presentation catalog —
-            // one load-time construction, shared by both.
+            // The blueprint table must exist before the presentation catalog: the
+            // slice catalog derives every RTS row (names, hull sizes, health) from
+            // the authoritative blueprint definitions.
             _blueprints = DefaultBlueprintCatalog.Create();
+            _catalog = CreateSliceCatalog(_blueprints);
 
             _tickBuffer = new UnitViewTickBuffer(
                 ClientReplicationWorld.DefaultCapacity,
@@ -1760,24 +1761,113 @@ namespace GlobalFront.Client.Presentation
         }
 
         /// <summary>
-        /// The three archetypes the catalog resolves, with a ring radius that
-        /// fits the hull this slice builds for each.
-        ///
-        /// <see cref="UnitKinds.Artillery"/> does not exist: the defined kinds are
-        /// Scout, Tank and BaseStructure, and the unit kind byte is protocol
-        /// significant (it is the 40th byte of an add record), so the third
-        /// archetype here is the third archetype the catalog and the HUD rows
-        /// already carry rather than a new kind invented for a demo.
+        /// The presentation catalog for every archetype the RTS slice can put on the
+        /// field (ТЗ 6.1-D): the roster's three — byte-for-byte the legacy values
+        /// the benchmark suite pins — plus the kinds the player can raise from the
+        /// build menu or queue in a factory, derived from the blueprint table (a
+        /// placed Supply Center or a produced Ranger needs a view, and a catalog
+        /// row is what sizes its hull and health bar).
         /// </summary>
-        private static UnitCatalog CreateSliceCatalog()
+        private UnitCatalog CreateSliceCatalog(IBlueprintCatalog blueprints)
         {
-            return new UnitCatalog(new[]
+            // The three the slice has always carried, untouched: the benchmark
+            // suite pins these names, health baselines and pick radii.
+            var rows = new List<UnitDefinition>
             {
-                new UnitDefinition(UnitKinds.Scout, "Scout", UnitCatalog.PrototypeMaximumHealth, 1500),
-                new UnitDefinition(UnitKinds.Tank, "Tank", UnitCatalog.PrototypeMaximumHealth, 2100),
-                new UnitDefinition(UnitKinds.BaseStructure, "Base structure", UnitCatalog.PrototypeMaximumHealth, 2700),
-            });
+                new(UnitKinds.Scout, "Scout", UnitCatalog.PrototypeMaximumHealth, 1500),
+                new(UnitKinds.Tank, "Tank", UnitCatalog.PrototypeMaximumHealth, 2100),
+                new(UnitKinds.BaseStructure, "Base structure", UnitCatalog.PrototypeMaximumHealth, 2700),
+            };
+
+            // Per kind beyond the three: the blueprint with the largest footprint
+            // represents the kind's hull for sizing, and its stats carry the health
+            // bar maximum.
+            var blueprintIds = new ushort[512];
+            var blueprintCount = blueprints.CopyBlueprintIds(blueprintIds);
+            var representatives = new Dictionary<byte, BlueprintDefinition>();
+            for (var index = 0; index < blueprintCount; index++)
+            {
+                if (!blueprints.TryGet(blueprintIds[index], out var definition) || !definition.IsResolved ||
+                    definition.LegacyKind < UnitKinds.Infantry)
+                {
+                    continue;
+                }
+
+                if (representatives.TryGetValue(definition.LegacyKind, out var current) &&
+                    current.FootprintWidthCells >= definition.FootprintWidthCells &&
+                    current.FootprintHeightCells >= definition.FootprintHeightCells)
+                {
+                    continue;
+                }
+
+                representatives[definition.LegacyKind] = definition;
+            }
+
+            for (var kind = UnitKinds.Infantry; kind < UnitKinds.Count; kind++)
+            {
+                if (!representatives.TryGetValue((byte)kind, out var definition))
+                {
+                    continue;
+                }
+
+                string displayName;
+                int radiusMillimetres;
+                switch ((byte)kind)
+                {
+                    case UnitKinds.Infantry:
+                        displayName = "Infantry";
+                        radiusMillimetres = 1100;
+                        break;
+                    case UnitKinds.SupplyCenter:
+                        displayName = "Supply center";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    case UnitKinds.Harvester:
+                        displayName = "Harvester";
+                        radiusMillimetres = 1900;
+                        break;
+                    case UnitKinds.Hacker:
+                        displayName = "Hacker";
+                        radiusMillimetres = 1100;
+                        break;
+                    case UnitKinds.DropZone:
+                        displayName = "Drop zone";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    case UnitKinds.BlackMarket:
+                        displayName = "Black market";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    case UnitKinds.OilRig:
+                        displayName = "Oil rig";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    case UnitKinds.InternetCenter:
+                        displayName = "Internet center";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    case UnitKinds.LogisticsHub:
+                        displayName = "Logistics hub";
+                        radiusMillimetres = BuildingPickRadius(definition);
+                        break;
+                    default:
+                        continue;
+                }
+
+                rows.Add(new UnitDefinition(
+                    (byte)kind, displayName, definition.Stats.MaximumHealth, radiusMillimetres));
+            }
+
+            return new UnitCatalog(rows.ToArray());
         }
+
+        /// <summary>Half-diagonal of the blueprint footprint in millimetres, padded
+        /// a little so a pick inside the walls still selects the building.</summary>
+        private static int BuildingPickRadius(BlueprintDefinition definition) =>
+            (int)(0.5f * Mathf.Sqrt(
+                definition.FootprintWidthCells * (float)definition.FootprintWidthCells +
+                definition.FootprintHeightCells * (float)definition.FootprintHeightCells) *
+                BuildingFootprint.SnapStepMm * 1.15f);
 
         private void StartMatch(int friendlyCount, int enemyCount, bool enemyAutoAcquire)
         {
@@ -2165,6 +2255,26 @@ namespace GlobalFront.Client.Presentation
                     _viewPool.Warmup((byte)kind, count);
                 }
             }
+
+            // ТЗ 6.1-D: the RTS match grows its roster in play — buildings raised
+            // from the build menu and units queued in a factory arrive as kinds the
+            // starting roster never carried, so every defined archetype gets a
+            // floor. Without it the pool refuses the first Supply Center (or the
+            // first produced Ranger) and the unit stays un-presented.
+            if (RosterMode == MatchRosterMode.RtsStartingBase)
+            {
+                for (var kind = 1; kind < UnitKinds.Count; kind++)
+                {
+                    var floor = kind == UnitKinds.Infantry || kind == UnitKinds.Tank || kind == UnitKinds.Scout
+                        ? 16
+                        : 6;
+                    var warmed = Math.Max(_entityCountByKind[kind], floor);
+                    if (warmed > 0)
+                    {
+                        _viewPool.Warmup((byte)kind, warmed);
+                    }
+                }
+            }
         }
 
         private void ReplicateUntilBaseline(int unitCount)
@@ -2370,6 +2480,18 @@ namespace GlobalFront.Client.Presentation
             AddPrototype(UnitKinds.Tank, 3.6f, 2.6f, 4.6f, 1.4f, new Color(0.42f, 0.46f, 0.34f, 1f));
             AddPrototype(UnitKinds.BaseStructure, 5.5f, 6.5f, 5.5f, 0.0f, new Color(0.72f, 0.55f, 0.22f, 1f));
             AddPrototype(UnitKinds.Infantry, 1.2f, 1.8f, 1.2f, 0.0f, new Color(0.20f, 0.65f, 0.35f, 1f));
+
+            // ТЗ 6.1-D: the RTS match grows its roster in play — buildings raised
+            // from the build menu and units queued in a factory arrive as kinds the
+            // starting roster never carried. Placeholder hulls, distinct per kind.
+            AddPrototype(UnitKinds.SupplyCenter, 3.0f, 2.4f, 3.0f, 0.0f, new Color(0.30f, 0.60f, 0.70f, 1f));
+            AddPrototype(UnitKinds.Harvester, 3.2f, 2.4f, 4.4f, 0.0f, new Color(0.80f, 0.55f, 0.20f, 1f));
+            AddPrototype(UnitKinds.Hacker, 1.4f, 1.8f, 1.4f, 0.0f, new Color(0.60f, 0.35f, 0.75f, 1f));
+            AddPrototype(UnitKinds.DropZone, 3.0f, 1.8f, 3.0f, 0.0f, new Color(0.55f, 0.58f, 0.62f, 1f));
+            AddPrototype(UnitKinds.BlackMarket, 2.8f, 2.2f, 2.8f, 0.0f, new Color(0.55f, 0.25f, 0.22f, 1f));
+            AddPrototype(UnitKinds.OilRig, 3.0f, 3.0f, 3.0f, 0.0f, new Color(0.45f, 0.38f, 0.28f, 1f));
+            AddPrototype(UnitKinds.InternetCenter, 2.6f, 2.6f, 2.6f, 0.0f, new Color(0.25f, 0.60f, 0.55f, 1f));
+            AddPrototype(UnitKinds.LogisticsHub, 3.0f, 2.4f, 3.2f, 0.0f, new Color(0.50f, 0.52f, 0.30f, 1f));
         }
 
         private void AddPrototype(byte kind, float width, float height, float depth, float turretSize, Color color)

@@ -171,6 +171,22 @@ namespace GlobalFront.Client.Placement
                 return;
             }
 
+            // The placement belongs to the builder that started it (ТЗ 6.1-D live
+            // playtest): the moment the player selects a different unit, the mode
+            // ends, so a stray left click cannot confirm a building the player
+            // stopped looking at. The ghost follows the mouse, which makes it easy
+            // to forget it is armed. An empty selection keeps the mode — a headless
+            // fixture (and the slice itself: while placing, a battlefield left click
+            // confirms or is ignored, never deselects) has no gesture that empties
+            // the selection.
+            if (_sequences.SelectedCount > 0 &&
+                (!TryGetSingleSelectedBuilder(_sequences, _world, out var currentBuilder, out _) ||
+                 currentBuilder != _activeBuilder))
+            {
+                CancelPlacement();
+                return;
+            }
+
             // Re-read the panels before asking whether the pointer is on one — the
             // same contract the selection driver keeps. Refresh is idempotent and the
             // table holds a handful of rects, so a second read per frame is noise.
