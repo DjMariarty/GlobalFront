@@ -8,6 +8,7 @@ using GlobalFront.Tests.EditMode.Integration.Replication;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools.Constraints;
+using UnityEngine.UI;
 using GcAssert = UnityEngine.TestTools.Constraints.Is;
 using Is = NUnit.Framework.Is;
 
@@ -223,6 +224,43 @@ namespace GlobalFront.Tests.EditMode.Client.UI
                 () => { hud.UpdateFromBridge(_bridge); },
                 Is.Not.AllocatingGCMemory(),
                 "OD-24: an unchanged frame must not format, write or allocate");
+        }
+
+        [Test]
+        public void Build_AllTextRowsLieStrictlyInsidePanelBounds()
+        {
+            var hud = CreateBuiltHud();
+            var panel = hud.PanelTransform;
+            Assert.That(panel, Is.Not.Null);
+            var panelHeight = panel.sizeDelta.y;
+            Assert.That(panelHeight, Is.EqualTo(100f));
+
+            var rows = new[]
+            {
+                hud.CreditsText,
+                hud.PowerText,
+                hud.LowPowerIndicator.GetComponent<Text>(),
+            };
+
+            for (var index = 0; index < rows.Length; index++)
+            {
+                Assert.That(rows[index], Is.Not.Null, $"row {index} Text component must exist");
+                var rect = rows[index].rectTransform;
+                Assert.That(rect.anchorMin, Is.EqualTo(new Vector2(0f, 1f)), $"{rows[index].name} must be top-left anchored");
+                Assert.That(rect.anchorMax, Is.EqualTo(new Vector2(0f, 1f)), $"{rows[index].name} must be top-left anchored");
+                Assert.That(rect.pivot, Is.EqualTo(new Vector2(0f, 1f)), $"{rows[index].name} must pivot from top-left");
+
+                var top = rect.anchoredPosition.y;
+                var bottom = top - rect.sizeDelta.y;
+                Assert.That(
+                    top,
+                    Is.LessThan(0f),
+                    $"{rows[index].name} anchoredPosition.y ({top:0.#}) must be negative to sit below the panel top edge");
+                Assert.That(
+                    bottom,
+                    Is.GreaterThanOrEqualTo(-panelHeight),
+                    $"{rows[index].name} bottom edge ({bottom:0.#}) must stay within the {panelHeight:0.#} px panel");
+            }
         }
 
         private ResourceEconomyHudPresenter CreateBuiltHud()

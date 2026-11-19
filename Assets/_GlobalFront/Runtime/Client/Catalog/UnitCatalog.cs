@@ -1,4 +1,5 @@
 using System;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Model;
 
 namespace GlobalFront.Client.Catalog
@@ -151,6 +152,7 @@ namespace GlobalFront.Client.Catalog
             // invented. Roster stats and footprints stay owner decisions; per kind
             // rows are what Phase 5 fills in.
             new UnitDefinition(UnitKinds.BaseStructure, "Base structure", PrototypeMaximumHealth, PrototypeRadiusMm),
+            new UnitDefinition(UnitKinds.Infantry, "Infantry", PrototypeMaximumHealth, PrototypeRadiusMm),
         });
 
         /// <summary>
@@ -179,6 +181,79 @@ namespace GlobalFront.Client.Catalog
             }
 
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Pre-indexed flat health lookup tables by <see cref="BlueprintId.Value"/> for
+    /// Zero-GC presentation and HUD health denominators. When a replicated entity
+    /// carries a valid <see cref="BlueprintId"/>, its authoritative maximum health
+    /// comes from the blueprint catalog rather than the legacy <see cref="UnitKinds"/>
+    /// prototype table (100 HP), while entities with <see cref="BlueprintId.None"/>
+    /// continue to fall back to <see cref="IUnitCatalog"/>.
+    /// </summary>
+    internal static class BlueprintHealthTable
+    {
+        private static readonly int[] DefaultMaxHealth;
+        private static readonly float[] DefaultInvMaxHealth;
+
+        static BlueprintHealthTable()
+        {
+            BuildTables(DefaultBlueprintCatalog.Create(), out DefaultMaxHealth, out DefaultInvMaxHealth);
+        }
+
+        public static void Resolve(
+            IBlueprintCatalog blueprints,
+            out int[] maxHealthByBlueprint,
+            out float[] invMaxHealthByBlueprint)
+        {
+            if (blueprints == null)
+            {
+                maxHealthByBlueprint = DefaultMaxHealth;
+                invMaxHealthByBlueprint = DefaultInvMaxHealth;
+                return;
+            }
+
+            BuildTables(blueprints, out maxHealthByBlueprint, out invMaxHealthByBlueprint);
+        }
+
+        private static void BuildTables(
+            IBlueprintCatalog blueprints,
+            out int[] maxHealthByBlueprint,
+            out float[] invMaxHealthByBlueprint)
+        {
+            var count = blueprints.Count;
+            if (count <= 0)
+            {
+                maxHealthByBlueprint = Array.Empty<int>();
+                invMaxHealthByBlueprint = Array.Empty<float>();
+                return;
+            }
+
+            var ids = new ushort[count];
+            var copied = blueprints.CopyBlueprintIds(ids);
+            var highestId = 0;
+            for (var index = 0; index < copied; index++)
+            {
+                if (ids[index] > highestId)
+                {
+                    highestId = ids[index];
+                }
+            }
+
+            maxHealthByBlueprint = new int[highestId + 1];
+            invMaxHealthByBlueprint = new float[highestId + 1];
+
+            for (var index = 0; index < copied; index++)
+            {
+                var id = ids[index];
+                if (blueprints.TryGet(id, out var definition) && definition.Stats.MaximumHealth > 0)
+                {
+                    var max = definition.Stats.MaximumHealth;
+                    maxHealthByBlueprint[id] = max;
+                    invMaxHealthByBlueprint[id] = 1f / max;
+                }
+            }
         }
     }
 }

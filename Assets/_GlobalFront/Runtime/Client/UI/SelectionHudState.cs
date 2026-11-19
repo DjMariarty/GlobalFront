@@ -2,6 +2,7 @@ using System;
 using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Presentation;
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Server;
@@ -136,6 +137,7 @@ namespace GlobalFront.Client.UI
         private readonly ClientReplicationWorld _world;
         private readonly int[] _kindCounts = new int[UnitKinds.Count];
         private readonly float[] _invMaxHealthByKind = new float[UnitKinds.Count];
+        private readonly float[] _invMaxHealthByBlueprint;
         private readonly string[] _kindNames = new string[UnitKinds.Count];
 
         private int _selectedCount;
@@ -151,7 +153,8 @@ namespace GlobalFront.Client.UI
         public SelectionHudState(
             UnitSelectionController selection,
             ClientReplicationWorld world,
-            IUnitCatalog catalog = null)
+            IUnitCatalog catalog = null,
+            IBlueprintCatalog blueprints = null)
         {
             if (selection == null)
             {
@@ -165,6 +168,7 @@ namespace GlobalFront.Client.UI
 
             _selection = selection;
             _world = world;
+            BlueprintHealthTable.Resolve(blueprints, out _, out _invMaxHealthByBlueprint);
 
             // The catalog is what makes a kind nameable and a health fraction
             // computable. Resolved once into flat arrays rather than queried per unit
@@ -305,9 +309,10 @@ namespace GlobalFront.Client.UI
                     counts[kind]++;
                 }
 
-                var invMax = (uint)kind < (uint)_invMaxHealthByKind.Length
-                    ? _invMaxHealthByKind[kind]
-                    : 0f;
+                var bpId = state.Blueprint.Value;
+                var invMax = bpId != 0 && bpId < _invMaxHealthByBlueprint.Length && _invMaxHealthByBlueprint[bpId] > 0f
+                    ? _invMaxHealthByBlueprint[bpId]
+                    : ((uint)kind < (uint)_invMaxHealthByKind.Length ? _invMaxHealthByKind[kind] : 0f);
                 if (invMax <= 0f)
                 {
                     continue;
@@ -425,32 +430,42 @@ namespace GlobalFront.Client.UI
 
         private static readonly string[] CommandNames =
         {
-            NoCommand,      // GameCommandType.None
-            "Move",         // Move
-            "Attack",       // Attack
-            "Attack move",  // AttackMove
-            "Stop",         // Stop
-            "Guard",        // Guard
-            "Build",        // Build
-            "Produce",      // Produce
-            "Ability",      // UseAbility
+            NoCommand,      // GameCommandType.None (0)
+            "Move",         // Move (1)
+            "Attack",       // Attack (2)
+            "Attack move",  // AttackMove (3)
+            "Stop",         // Stop (4)
+            "Guard",        // Guard (5)
+            "Build",        // Build (6)
+            "Produce",      // Produce (7)
+            "Ability",      // UseAbility (8)
+            "Set rally",    // SetRally (9)
+            "Cancel",       // Cancel (10)
         };
 
         private static readonly string[] RejectionNames =
         {
-            "Accepted",          // MatchCommandRejection.None
-            "Match over",        // MatchOver
-            "Header rejected",   // HeaderRejected
-            "Duplicate order",   // DuplicateSequence
-            "Unsupported order", // UnsupportedCommandType
-            "Invalid payload",   // InvalidPayload
-            "Unknown unit",      // UnknownEntity
-            "Not your unit",     // NotEntityOwner
-            "Unit is gone",      // EntityNotAlive
-            "Formation off map", // FormationOutOfBounds
-            "Session rejected",  // SessionRejected
-            "Allied target",     // FriendlyTarget
-            "Target in fog",     // TargetInFogOfWar
+            "Accepted",          // MatchCommandRejection.None (0)
+            "Match over",        // MatchOver (1)
+            "Header rejected",   // HeaderRejected (2)
+            "Duplicate order",   // DuplicateSequence (3)
+            "Unsupported order", // UnsupportedCommandType (4)
+            "Invalid payload",   // InvalidPayload (5)
+            "Unknown unit",      // UnknownEntity (6)
+            "Not your unit",     // NotEntityOwner (7)
+            "Unit is gone",      // EntityNotAlive (8)
+            "Formation off map", // FormationOutOfBounds (9)
+            "Session rejected",  // SessionRejected (10)
+            "Allied target",     // FriendlyTarget (11)
+            "Target in fog",     // TargetInFogOfWar (12)
+            "Unknown blueprint", // UnknownBlueprint (13)
+            "Queue full",        // ProductionQueueFull (14)
+            "Not completed",     // BuildingNotCompleted (15)
+            "Site blocked",      // ConstructionRejected (16)
+            "No builder",        // BuilderRequired (17)
+            "Hacker cap",        // HackerCapacityReached (18)
+            "No funds",          // InsufficientFunds (19)
+            "Wrong faction",     // FactionMismatch (20)
         };
 
         private const string Unrecognised = "Unrecognised";

@@ -65,7 +65,7 @@ namespace GlobalFront.Client.UI
         // bottom strip the three panels sit side by side and the battlefield above them is
         // open.
         [SerializeField] private Vector2 panelPosition = new Vector2(312f, 16f);
-        [SerializeField] private Vector2 panelSize = new Vector2(240f, 208f);
+        [SerializeField] private Vector2 panelSize = new Vector2(288f, 230f);
         [SerializeField] private int sortingOrder = PermanentHudPresenter.SelectionCanvasSortingOrder;
 
         [Header("Content (optional; assigned by the HUD scene)")]
@@ -190,6 +190,10 @@ namespace GlobalFront.Client.UI
             _kindLabels[UnitKinds.BaseStructure] = structureRow.label;
             _kindValues[UnitKinds.BaseStructure] = structureRow.value;
 
+            var infantryRow = CreateRow(_panelRect, "Infantry", row++, ValueColumnX);
+            _kindLabels[UnitKinds.Infantry] = infantryRow.label;
+            _kindValues[UnitKinds.Infantry] = infantryRow.value;
+
             _healthValue = CreateRow(_panelRect, "Health", row++, ValueColumnX).value;
             _commandValue = CreateRow(_panelRect, "Order", row++, ValueColumnX).value;
             _rejectionValue = CreateRow(_panelRect, "Result", row++, ValueColumnX).value;
@@ -217,6 +221,7 @@ namespace GlobalFront.Client.UI
             SetLabel(_kindLabels[UnitKinds.Scout], state.KindName(UnitKinds.Scout));
             SetLabel(_kindLabels[UnitKinds.Tank], state.KindName(UnitKinds.Tank));
             SetLabel(_kindLabels[UnitKinds.BaseStructure], state.KindName(UnitKinds.BaseStructure));
+            SetLabel(_kindLabels[UnitKinds.Infantry], state.KindName(UnitKinds.Infantry));
 
             // Re-configuring a panel — a different catalog, a different session, the
             // same HUD re-adopted after a reconnect — means every displayed number is
@@ -393,7 +398,7 @@ namespace GlobalFront.Client.UI
                     "Value " + label,
                     parent,
                     new Vector2(valueOffset, y),
-                    new Vector2(64f, 20f),
+                    new Vector2(156f, 20f),
                     HudStringTable.NotAvailable));
         }
 

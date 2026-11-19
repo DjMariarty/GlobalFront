@@ -814,7 +814,7 @@ namespace GlobalFront.Tests.PlayMode
             Assert.That(hud.PanelTransform, Is.Not.Null);
             var labels = new[]
             {
-                "Selected", "Scout", "Tank", "Structure", "Health", "Order", "Result", "Issued", "Refused",
+                "Selected", "Scout", "Tank", "Structure", "Infantry", "Health", "Order", "Result", "Issued", "Refused",
             };
 
             var measured = 0;

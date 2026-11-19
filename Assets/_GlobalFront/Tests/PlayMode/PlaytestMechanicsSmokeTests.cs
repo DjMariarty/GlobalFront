@@ -48,6 +48,7 @@ namespace GlobalFront.Tests.PlayMode
     [TestFixture]
     public sealed class PlaytestMechanicsSmokeTests : InputTestFixture
     {
+        private const string RuntimeRootName = "[GlobalFront Runtime]";
         private const int PlaytestTickRate = 20;
 
         private static readonly BlueprintId HqBlueprint = new BlueprintId(110);
@@ -81,7 +82,40 @@ namespace GlobalFront.Tests.PlayMode
                 _serverObject = null;
             }
 
+            var rig = Object.FindAnyObjectByType<RtsCameraController>();
+            if (rig != null && !rig.enabled)
+            {
+                rig.enabled = true;
+            }
+
+            var input = Object.FindAnyObjectByType<RtsInputManager>();
+            if (input != null && input.IsMockMode)
+            {
+                input.ResetMockInputs();
+                input.SetMockMode(false);
+            }
+
+            RestoreLegacyPrototype();
+
             base.TearDown();
+        }
+
+        private static void RestoreLegacyPrototype()
+        {
+            if (Object.FindAnyObjectByType<PrototypeRtsController>() != null)
+            {
+                return;
+            }
+
+            var runtime = GameObject.Find(RuntimeRootName);
+            if (runtime == null)
+            {
+                return;
+            }
+
+            runtime.AddComponent<PrototypeWorldBootstrap>();
+            runtime.AddComponent<PrototypeRtsController>();
+            runtime.AddComponent<PrototypeHud>();
         }
 
         [UnityTest]

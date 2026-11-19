@@ -1,6 +1,7 @@
 using System;
 using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Simulation;
 
 namespace GlobalFront.Client.Presentation
@@ -288,6 +289,7 @@ namespace GlobalFront.Client.Presentation
         private readonly int _capacity;
         private readonly double _tickDurationSeconds;
         private readonly IUnitCatalog _catalog;
+        private readonly float[] _invMaxHealthByBlueprint;
 
         private ulong _capturedTick = EmptyTick;
         private ulong _minimumAcceptableTick = EmptyTick;
@@ -315,7 +317,8 @@ namespace GlobalFront.Client.Presentation
         public UnitViewTickBuffer(
             int capacity = DefaultCapacity,
             double tickDurationSeconds = SimulationConstants.ServerTickDurationSeconds,
-            IUnitCatalog catalog = null)
+            IUnitCatalog catalog = null,
+            IBlueprintCatalog blueprints = null)
         {
             if (capacity <= 0)
             {
@@ -330,6 +333,7 @@ namespace GlobalFront.Client.Presentation
             _capacity = capacity;
             _tickDurationSeconds = tickDurationSeconds;
             _catalog = catalog ?? UnitCatalog.Default;
+            BlueprintHealthTable.Resolve(blueprints, out _, out _invMaxHealthByBlueprint);
 
             var entries = capacity * HistoryTicks;
             _sampleTick = new ulong[entries];
@@ -524,10 +528,17 @@ namespace GlobalFront.Client.Presentation
                 // which asks for an empty bar and is otherwise indistinguishable from
                 // "no stat resolved" — and an Unknown archetype leaves the 0 that
                 // makes the bar read empty instead of dividing.
-                if (!hadSample && !_slotHealthOverridden[slot] &&
-                    _catalog.TryGet(state.UnitKind, out var definition))
+                if (!hadSample && !_slotHealthOverridden[slot])
                 {
-                    _slotInvMaxHealth[slot] = definition.InvMaxHealth;
+                    var bpId = state.Blueprint.Value;
+                    if (bpId != 0 && bpId < _invMaxHealthByBlueprint.Length && _invMaxHealthByBlueprint[bpId] > 0f)
+                    {
+                        _slotInvMaxHealth[slot] = _invMaxHealthByBlueprint[bpId];
+                    }
+                    else if (_catalog.TryGet(state.UnitKind, out var definition))
+                    {
+                        _slotInvMaxHealth[slot] = definition.InvMaxHealth;
+                    }
                 }
 
                 // Presentation state is per slot, not per unit. A recycled slot has no

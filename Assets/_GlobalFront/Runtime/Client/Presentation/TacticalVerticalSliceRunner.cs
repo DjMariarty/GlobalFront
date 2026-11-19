@@ -1767,11 +1767,12 @@ namespace GlobalFront.Client.Presentation
             _tickBuffer = new UnitViewTickBuffer(
                 ClientReplicationWorld.DefaultCapacity,
                 SimulationConstants.ServerTickDurationSeconds,
-                _catalog);
+                _catalog,
+                _blueprints);
 
             var poolRoot = transform;
             _viewPool = new UnitViewPool(poolRoot);
-            _binder = new UnitViewBinder(_viewPool, _world, _tickBuffer, _catalog);
+            _binder = new UnitViewBinder(_viewPool, _world, _tickBuffer, _catalog, _blueprints);
 
             // OD-42: a keyframe wipes and rebuilds the replicated table, so the
             // binder has to drop every stale slot binding and re-prime the ring
@@ -2043,7 +2044,7 @@ namespace GlobalFront.Client.Presentation
 
             _pointerBlocker = new TacticalHudPointerBlocker();
             _radarModel = new MinimapRadarModel(_world, _selection, MinimapBounds.Default);
-            _selectionHudModel = new SelectionHudState(_selection, _world, _catalog)
+            _selectionHudModel = new SelectionHudState(_selection, _world, _catalog, _blueprints)
             {
                 // The panel reports refusals as well as orders, because an order
                 // the server rejected is the thing a player needs to see.

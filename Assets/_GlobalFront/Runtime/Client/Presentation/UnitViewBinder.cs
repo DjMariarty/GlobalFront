@@ -1,6 +1,7 @@
 using System;
 using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Model;
 using UnityEngine;
 
@@ -65,6 +66,8 @@ namespace GlobalFront.Client.Presentation
         /// being drawn at all.
         /// </summary>
         private readonly UnitDefinition[] _definitionByKind;
+        private readonly int[] _maxHealthByBlueprint;
+        private readonly float[] _invMaxHealthByBlueprint;
 
         private readonly int _slotLimit;
 
@@ -79,7 +82,8 @@ namespace GlobalFront.Client.Presentation
             UnitViewPool pool,
             ClientReplicationWorld world,
             UnitViewTickBuffer buffer,
-            IUnitCatalog catalog = null)
+            IUnitCatalog catalog = null,
+            IBlueprintCatalog blueprints = null)
         {
             if (pool == null)
             {
@@ -115,6 +119,8 @@ namespace GlobalFront.Client.Presentation
                     _definitionByKind[kind] = definition;
                 }
             }
+
+            BlueprintHealthTable.Resolve(blueprints, out _maxHealthByBlueprint, out _invMaxHealthByBlueprint);
 
             if (_slotLimit > pool.MaximumViews)
             {
@@ -329,8 +335,15 @@ namespace GlobalFront.Client.Presentation
             var definition = (uint)state.UnitKind < (uint)_definitionByKind.Length
                 ? _definitionByKind[state.UnitKind]
                 : default;
-            view.Bind(state.Entity, definition.MaximumHealth, definition.RadiusMillimetres);
-            view.SnapToAuthority(in state, definition.InvMaxHealth);
+            var bpId = state.Blueprint.Value;
+            var maxHealth = bpId != 0 && bpId < _maxHealthByBlueprint.Length && _maxHealthByBlueprint[bpId] > 0
+                ? _maxHealthByBlueprint[bpId]
+                : definition.MaximumHealth;
+            var invMaxHealth = bpId != 0 && bpId < _invMaxHealthByBlueprint.Length && _invMaxHealthByBlueprint[bpId] > 0f
+                ? _invMaxHealthByBlueprint[bpId]
+                : definition.InvMaxHealth;
+            view.Bind(state.Entity, maxHealth, definition.RadiusMillimetres);
+            view.SnapToAuthority(in state, invMaxHealth);
 
             _viewBySlot[slot] = view;
             _capturedTickAtBind[slot] = capturedTick;

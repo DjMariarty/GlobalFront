@@ -143,18 +143,21 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             byte owner,
             int xMillimetres,
             int zMillimetres,
-            byte kind)
+            byte kind,
+            int health = FullHealth,
+            BlueprintId blueprint = default)
         {
             return new DeltaAddRecord(
                 new EntityId(entity),
                 new PlayerId(owner),
                 new WorldPointMm(xMillimetres, zMillimetres),
-                FullHealth,
+                health,
                 false,
                 new WorldPointMm(0, 0),
                 new EntityId(0),
                 false,
-                kind);
+                kind,
+                blueprint);
         }
 
         private int Spawn(
@@ -162,10 +165,12 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             int xMillimetres,
             int zMillimetres,
             byte owner = Local,
-            byte kind = UnitKinds.Scout)
+            byte kind = UnitKinds.Scout,
+            int health = FullHealth,
+            BlueprintId blueprint = default)
         {
             Assert.That(
-                _world.ApplyAdd(Add(entity, owner, xMillimetres, zMillimetres, kind)),
+                _world.ApplyAdd(Add(entity, owner, xMillimetres, zMillimetres, kind, health, blueprint)),
                 Is.EqualTo(ClientWorldApplyResult.Ok));
 
             _pool.Warmup(kind, _pool.OwnedCount(kind) + 1);
@@ -2510,8 +2515,10 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 "a new kind must not be presentable but invisible on the panel");
             Assert.That(harness.Dynamic.GetKindValue(UnitKinds.Scout), Is.Not.Null);
             Assert.That(harness.Dynamic.GetKindValue(UnitKinds.Tank), Is.Not.Null);
+            Assert.That(harness.Dynamic.GetKindValue(UnitKinds.Infantry), Is.Not.Null);
             Assert.That(harness.Dynamic.GetKindValue(0), Is.Null, "Unknown is a lookup miss, not an archetype");
             Assert.That(harness.State.KindName(UnitKinds.Scout), Is.EqualTo("Scout"));
+            Assert.That(harness.State.KindName(UnitKinds.Infantry), Is.EqualTo("Infantry"));
         }
 
         [Test]
@@ -2906,7 +2913,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Assert.That(height, Is.GreaterThan(0f), "the inspector has no height to fit rows inside");
 
             var texts = panel.GetComponentsInChildren<Text>(true);
-            Assert.That(texts.Length, Is.EqualTo(18), "nine rows, a label and a value each");
+            Assert.That(texts.Length, Is.EqualTo(20), "ten rows, a label and a value each");
 
             foreach (var text in texts)
             {
@@ -2945,7 +2952,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             // gives its rows.
             var labels = new[]
             {
-                "Selected", "Scout", "Tank", "Structure", "Health", "Order", "Result", "Issued", "Refused",
+                "Selected", "Scout", "Tank", "Structure", "Infantry", "Health", "Order", "Result", "Issued", "Refused",
             };
 
             for (var index = 0; index < labels.Length; index++)
@@ -3389,6 +3396,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 "and Configure is what names it, from the catalog the state resolved");
             Assert.That(presenter.GetKindLabel(UnitKinds.Tank).text, Is.EqualTo("Tank"));
             Assert.That(presenter.GetKindLabel(UnitKinds.BaseStructure).text, Is.EqualTo("Structure"));
+            Assert.That(presenter.GetKindLabel(UnitKinds.Infantry).text, Is.EqualTo("Infantry"));
             Assert.That(presenter.GetKindLabel(UnitKinds.Unknown), Is.Null,
                 "Unknown is a lookup miss, not an archetype row");
             Assert.That(presenter.GetKindLabel(99), Is.Null);
@@ -4033,6 +4041,152 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Assert.That(harness.Blocker.IsEmpty, Is.True);
         }
 
+        [Test]
+        public void BlueprintHealth_DamagedHqConstructionFrameAndPrototypeUnit_ComputeExactHealthFractionAndPercent()
+        {
+            var hqBlueprint = new BlueprintId(110);       // USA Command Center: MaxHealth = 4000
+            var barracksBlueprint = new BlueprintId(113); // USA Barracks: MaxHealth = 1500
+
+            var hqSlot = Spawn(
+                entity: 1,
+                xMillimetres: Ax,
+                zMillimetres: RowZ,
+                owner: Local,
+                kind: UnitKinds.BaseStructure,
+                health: 3565,
+                blueprint: hqBlueprint);
+
+            var frameSlot = Spawn(
+                entity: 2,
+                xMillimetres: Bx,
+                zMillimetres: RowZ,
+                owner: Local,
+                kind: UnitKinds.BaseStructure,
+                health: 500,
+                blueprint: barracksBlueprint);
+
+            var protoSlot = Spawn(
+                entity: 3,
+                xMillimetres: Cx,
+                zMillimetres: RowZ,
+                owner: Local,
+                kind: UnitKinds.Scout,
+                health: 100,
+                blueprint: BlueprintId.None);
+
+            Assert.That(_binder.TryGetView(hqSlot, out var hqView), Is.True);
+            Assert.That(hqView.MaxHealth, Is.EqualTo(4000));
+            Assert.That(hqView.HealthFraction, Is.EqualTo(3565f / 4000f).Within(1e-5f));
+            Assert.That(_buffer.TrySample(hqSlot, out var hqPose), Is.True);
+            Assert.That(hqPose.HealthFraction, Is.EqualTo(3565f / 4000f).Within(1e-5f));
+
+            Assert.That(_binder.TryGetView(frameSlot, out var frameView), Is.True);
+            Assert.That(frameView.MaxHealth, Is.EqualTo(1500));
+            Assert.That(frameView.HealthFraction, Is.EqualTo(500f / 1500f).Within(1e-5f));
+            Assert.That(_buffer.TrySample(frameSlot, out var framePose), Is.True);
+            Assert.That(framePose.HealthFraction, Is.EqualTo(500f / 1500f).Within(1e-5f));
+
+            Assert.That(_binder.TryGetView(protoSlot, out var protoView), Is.True);
+            Assert.That(protoView.MaxHealth, Is.EqualTo(100));
+            Assert.That(protoView.HealthFraction, Is.EqualTo(1f).Within(1e-5f));
+
+            var state = new SelectionHudState(_selection, _world);
+
+            _selection.ClearSelection();
+            _selection.AddSelected(new EntityId(1), hqSlot);
+            state.Update();
+            Assert.That(state.HealthPercent, Is.EqualTo(89), "3565 / 4000 HP rounds to 89%");
+            Assert.That(state.HealthText, Is.EqualTo("89%"));
+
+            _selection.ClearSelection();
+            _selection.AddSelected(new EntityId(2), frameSlot);
+            state.Update();
+            Assert.That(state.HealthPercent, Is.EqualTo(33), "500 / 1500 HP construction frame rounds to 33%");
+            Assert.That(state.HealthText, Is.EqualTo("33%"));
+
+            _selection.ClearSelection();
+            _selection.AddSelected(new EntityId(3), protoSlot);
+            state.Update();
+            Assert.That(state.HealthPercent, Is.EqualTo(100), "BlueprintId.None prototype unit keeps 100 / 100 HP = 100%");
+            Assert.That(state.HealthText, Is.EqualTo("100%"));
+        }
+
+        [Test]
+        public void HudText_EveryCommandAndRejectionCodeMapsAndFitsInsideValueColumn()
+        {
+            var harness = BuildHarness();
+            var panel = harness.Dynamic.PanelTransform;
+            var orderValue = RowText(panel, "Value", "Order");
+            var resultValue = RowText(panel, "Value", "Result");
+            var valueWidth = resultValue.rectTransform.rect.width;
+            Assert.That(valueWidth, Is.GreaterThan(100f), "value column must be wide enough for outcome strings");
+
+            for (var code = 0; code <= 10; code++)
+            {
+                var command = (GameCommandType)code;
+                var wording = TacticalHudText.ForCommand(command);
+                Assert.That(wording, Is.Not.Null.And.Not.Empty);
+                Assert.That(wording, Is.Not.EqualTo("Unrecognised"),
+                    $"GameCommandType.{command} ({code}) must have an explicit entry in TacticalHudText.CommandNames");
+
+                orderValue.text = wording;
+                Assert.That(
+                    orderValue.preferredWidth,
+                    Is.LessThanOrEqualTo(valueWidth),
+                    $"Order wording '{wording}' ({orderValue.preferredWidth:0.#} px) exceeds value column width ({valueWidth:0.#} px)");
+            }
+
+            Assert.That(TacticalHudText.ForCommand(GameCommandType.SetRally), Is.EqualTo("Set rally"));
+            Assert.That(TacticalHudText.ForCommand(GameCommandType.Cancel), Is.EqualTo("Cancel"));
+
+            for (var code = 0; code <= 20; code++)
+            {
+                var rejection = (MatchCommandRejection)code;
+                var wording = TacticalHudText.ForRejection(rejection, hasCommand: true);
+                Assert.That(wording, Is.Not.Null.And.Not.Empty);
+                Assert.That(wording, Is.Not.EqualTo("Unrecognised"),
+                    $"MatchCommandRejection.{rejection} ({code}) must have an explicit entry in TacticalHudText.RejectionNames");
+
+                resultValue.text = wording;
+                Assert.That(
+                    resultValue.preferredWidth,
+                    Is.LessThanOrEqualTo(valueWidth),
+                    $"Result wording '{wording}' ({resultValue.preferredWidth:0.#} px) exceeds value column width ({valueWidth:0.#} px)");
+            }
+
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.UnknownBlueprint, true), Is.EqualTo("Unknown blueprint"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.ProductionQueueFull, true), Is.EqualTo("Queue full"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.BuildingNotCompleted, true), Is.EqualTo("Not completed"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.ConstructionRejected, true), Is.EqualTo("Site blocked"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.BuilderRequired, true), Is.EqualTo("No builder"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.HackerCapacityReached, true), Is.EqualTo("Hacker cap"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.InsufficientFunds, true), Is.EqualTo("No funds"));
+            Assert.That(TacticalHudText.ForRejection(MatchCommandRejection.FactionMismatch, true), Is.EqualTo("Wrong faction"));
+        }
+
+        [Test]
+        public void SelectionHud_InfantrySelectionUpdatesInfantryRowAndFitsBelowBuildMenu()
+        {
+            var harness = BuildHarness();
+            var inspector = AuthoredRect(harness.Dynamic.PanelTransform, "selection inspector");
+            Assert.That(
+                inspector.yMax,
+                Is.LessThan(BuildMenuPresenter.PanelBottomPixels),
+                $"10-row SelectionPanel top ({inspector.yMax:0.#} px) must stay strictly below BuildMenu/ProductionMenu ({BuildMenuPresenter.PanelBottomPixels:0.#} px)");
+
+            var rangerA = Spawn(1, Ax, RowZ, Local, UnitKinds.Infantry, health: 100, blueprint: new BlueprintId(100));
+            var rangerB = Spawn(2, Bx, RowZ, Local, UnitKinds.Infantry, health: 100, blueprint: new BlueprintId(100));
+            _selection.AddSelected(new EntityId(1), rangerA);
+            _selection.AddSelected(new EntityId(2), rangerB);
+
+            harness.Dynamic.ManualUpdate();
+
+            Assert.That(harness.Dynamic.DisplayedCount, Is.EqualTo("2"));
+            Assert.That(harness.Dynamic.DisplayedKindCount(UnitKinds.Infantry), Is.EqualTo("2"));
+            Assert.That(harness.Dynamic.GetKindValue(UnitKinds.Infantry).text, Is.EqualTo("2"));
+            Assert.That(harness.Dynamic.GetKindLabel(UnitKinds.Infantry).text, Is.EqualTo("Infantry"));
+        }
+
         // --------------------------------------------------------------------- helpers
 
         /// <summary>
@@ -4199,6 +4353,9 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             private static readonly UnitDefinition StructureRow =
                 new UnitDefinition(UnitKinds.BaseStructure, "Structure", FullHealth, RowRadiusMm);
 
+            private static readonly UnitDefinition InfantryRow =
+                new UnitDefinition(UnitKinds.Infantry, "Infantry", FullHealth, RowRadiusMm);
+
             public bool TryGet(byte kind, out UnitDefinition definition)
             {
                 switch (kind)
@@ -4211,6 +4368,9 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                         return true;
                     case UnitKinds.BaseStructure:
                         definition = StructureRow;
+                        return true;
+                    case UnitKinds.Infantry:
+                        definition = InfantryRow;
                         return true;
                     default:
                         definition = default;

@@ -171,15 +171,15 @@ namespace GlobalFront.Client.UI
 
             _creditsText = CreateText(
                 "Credits", _panelRect,
-                new Vector2(12f, 8f), new Vector2(336f, 28f),
+                new Vector2(12f, -8f), new Vector2(336f, 28f),
                 CreditsFontSize, HudStringTable.NotAvailable);
             _powerText = CreateText(
                 "Power", _panelRect,
-                new Vector2(12f, 44f), new Vector2(336f, 24f),
+                new Vector2(12f, -44f), new Vector2(336f, 24f),
                 PowerFontSize, HudStringTable.NotAvailable);
             _lowPowerText = CreateText(
                 "Low Power", _panelRect,
-                new Vector2(12f, 72f), new Vector2(336f, 24f),
+                new Vector2(12f, -72f), new Vector2(336f, 24f),
                 LowPowerFontSize, "LOW POWER");
             _lowPowerText.color = lowPowerColor;
             _lowPowerText.gameObject.SetActive(false);

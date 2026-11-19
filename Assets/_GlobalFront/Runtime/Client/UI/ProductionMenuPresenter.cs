@@ -724,6 +724,12 @@ namespace GlobalFront.Client.UI
             var text = CreateChildText(buttonObject.transform, "Label", new Rect(0f, 0f, 1f, 1f), fontSize);
             text.alignment = TextAnchor.MiddleCenter;
             text.text = label;
+            var labelRect = text.rectTransform;
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = Vector2.one;
+            labelRect.pivot = new Vector2(0.5f, 0.5f);
+            labelRect.offsetMin = Vector2.zero;
+            labelRect.offsetMax = Vector2.zero;
             return button;
         }
 

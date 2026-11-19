@@ -18,6 +18,7 @@ using GlobalFront.Server.Transport;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools.Constraints;
+using UnityEngine.UI;
 using GcAssert = UnityEngine.TestTools.Constraints.Is;
 using Is = NUnit.Framework.Is;
 using Object = UnityEngine.Object;
@@ -468,6 +469,39 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 },
                 Is.Not.AllocatingGCMemory(),
                 "OD-24: a steady frame of the production menu — buttons, queue readout, progress — allocates nothing");
+        }
+
+        [Test]
+        public void ProductionMenu_CancelButtonLabelsStretchAcrossFullButtonRectAndFitText()
+        {
+            Assert.That(_menu.CancelQueueButton, Is.Not.Null);
+            Assert.That(_menu.CancelConstructionButton, Is.Not.Null);
+
+            var queueButtonRect = (RectTransform)_menu.CancelQueueButton.transform;
+            var queueLabel = _menu.CancelQueueButton.GetComponentInChildren<Text>(true);
+            Assert.That(queueLabel, Is.Not.Null);
+            Assert.That(queueLabel.text, Is.EqualTo("CANCEL"));
+            Assert.That(queueLabel.rectTransform.rect.width, Is.EqualTo(queueButtonRect.rect.width).Within(0.01f),
+                "CancelQueueButton Label must stretch across the full button width (not 1x1)");
+            Assert.That(queueLabel.rectTransform.rect.height, Is.EqualTo(queueButtonRect.rect.height).Within(0.01f),
+                "CancelQueueButton Label must stretch across the full button height (not 1x1)");
+            Assert.That(queueLabel.rectTransform.rect.width, Is.GreaterThanOrEqualTo(queueLabel.preferredWidth),
+                "CANCEL text must fit horizontally inside CancelQueueButton Label without clipping");
+            Assert.That(queueLabel.rectTransform.rect.height, Is.GreaterThanOrEqualTo(queueLabel.preferredHeight),
+                "CANCEL text must fit vertically inside CancelQueueButton Label without truncation");
+
+            var constructionButtonRect = (RectTransform)_menu.CancelConstructionButton.transform;
+            var constructionLabel = _menu.CancelConstructionButton.GetComponentInChildren<Text>(true);
+            Assert.That(constructionLabel, Is.Not.Null);
+            Assert.That(constructionLabel.text, Is.EqualTo("CANCEL CONSTRUCTION"));
+            Assert.That(constructionLabel.rectTransform.rect.width, Is.EqualTo(constructionButtonRect.rect.width).Within(0.01f),
+                "CancelConstructionButton Label must stretch across the full button width (not 1x1)");
+            Assert.That(constructionLabel.rectTransform.rect.height, Is.EqualTo(constructionButtonRect.rect.height).Within(0.01f),
+                "CancelConstructionButton Label must stretch across the full button height (not 1x1)");
+            Assert.That(constructionLabel.rectTransform.rect.width, Is.GreaterThanOrEqualTo(constructionLabel.preferredWidth),
+                "CANCEL CONSTRUCTION text must fit horizontally inside CancelConstructionButton Label without clipping");
+            Assert.That(constructionLabel.rectTransform.rect.height, Is.GreaterThanOrEqualTo(constructionLabel.preferredHeight),
+                "CANCEL CONSTRUCTION text must fit vertically inside CancelConstructionButton Label without truncation");
         }
 
         // ---------------------------------------------------------------- helpers
