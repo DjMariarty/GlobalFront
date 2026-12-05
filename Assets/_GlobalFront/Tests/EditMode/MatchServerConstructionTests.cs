@@ -1,4 +1,5 @@
 using System;
+using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
@@ -525,6 +526,194 @@ namespace GlobalFront.Tests.EditMode
             Assert.That(server.Construction.Count, Is.EqualTo(0), "all sites completed within the window");
             Assert.That(server.PowerLedger.GetPowerState(PlayerOne).Produced, Is.EqualTo(50), "all 50 frames connected their +1 delta");
             Assert.That(server.UnitCount, Is.EqualTo(61), "50 frames + 10 dozers + 1 passive opponent, no roster churn");
+        }
+
+        // ------------------------------------------------------------------
+        // 10 — autonoezzd dozera i osvobozhdenie pri ruchnykh prikazakh
+        // (live-playtest regression: stranded dozer + stuck builder binding).
+        // ------------------------------------------------------------------
+
+        private static EntityId SpawnCatalogBuilder(
+            MatchServer server, ulong idValue, WorldPointMm position)
+        {
+            var entity = new EntityId(idValue);
+            Assert.That(
+                server.SpawnUnitWithEntity(
+                    entity, PlayerOne, new CombatStats(100, 1, 0, 1),
+                    position, 500, false, UnitKinds.Tank, blueprintId: 174),
+                Is.EqualTo(entity),
+                "scenario setup: catalog dozer must spawn");
+            return entity;
+        }
+
+        [Test]
+        public void TryOrderBuild_FarDozer_AutoDrivesToEdgeAndCompletes()
+        {
+            var server = new MatchServer();
+            SpawnPassiveOpponent(server);
+            server.Economy.SetCredits(PlayerOne, 1_000_000);
+
+            // 20 000 mm east of the (0,0) cell centre — outside the 15 000 mm
+            // work radius, so without the approach order the site would freeze
+            // at 0‰ forever (the stranded-dozer live failure).
+            EntityId dozer = SpawnCatalogBuilder(
+                server, 900, new WorldPointMm(20_250, 250));
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 1, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 0, 0),
+                Is.EqualTo(MatchCommandRejection.None));
+            Assert.That(server.Construction.Count, Is.EqualTo(1));
+
+            Assert.That(server.TryGetUnit(dozer, out var enRoute), Is.True);
+            Assert.That(
+                enRoute.HasMoveTarget, Is.True,
+                "the assign must arm the approach move without any manual order");
+
+            bool sawPresentBuilder = false;
+            int ticks = 0;
+            while (server.Construction.Count > 0 && ticks < 600)
+            {
+                server.TickOnce();
+                ticks++;
+                if (server.Construction.Count > 0)
+                {
+                    ConstructionSiteState site = server.Construction.GetAt(0);
+                    sawPresentBuilder |= site.PresentBuilders >= 1;
+                }
+            }
+
+            Assert.That(
+                server.Construction.Count, Is.EqualTo(0),
+                "the dozer must drive in and finish the frame");
+            Assert.That(
+                sawPresentBuilder, Is.True,
+                "PresentBuilders must reach 1 while the dozer stands at the pad");
+            Assert.That(server.TryGetUnit(dozer, out var done), Is.True);
+            Assert.That(done.HasMoveTarget, Is.False, "the dozer stops at the pad");
+            Assert.That(
+                CombatMath.IsWithinRange(done.Position, new WorldPointMm(250, 250), ConstructionRegistry.DefaultBuildWorkRadiusMm),
+                Is.True,
+                "the dozer must stand inside the work radius, not at the centre");
+        }
+
+        [Test]
+        public void TryCancelBuilding_EnRoute_StopsBuilderAndFreesIt()
+        {
+            var server = new MatchServer();
+            SpawnPassiveOpponent(server);
+            server.Economy.SetCredits(PlayerOne, 1_000_000);
+
+            EntityId dozer = SpawnCatalogBuilder(
+                server, 900, new WorldPointMm(20_250, 250));
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 1, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 0, 0),
+                Is.EqualTo(MatchCommandRejection.None));
+
+            // Drive part of the way, cancel on approach.
+            server.ExecuteTicks(5);
+            Assert.That(server.TryGetUnit(dozer, out var enRoute), Is.True);
+            Assert.That(enRoute.HasMoveTarget, Is.True, "scenario sanity: still driving");
+
+            ulong frameId = server.Construction.GetAt(0).BuildingEntityId;
+            Assert.That(server.TryCancelBuilding(PlayerOne, frameId, out _), Is.True);
+
+            Assert.That(server.TryGetUnit(dozer, out var stopped), Is.True);
+            Assert.That(
+                stopped.HasMoveTarget, Is.False,
+                "an en-route dozer must not keep driving to a cancelled pad");
+            Assert.That(
+                server.Construction.TryGetBuilderActivity(dozer.Value, out _), Is.False,
+                "the builder is released and can take a fresh order");
+
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 2, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 10, 0),
+                Is.EqualTo(MatchCommandRejection.None),
+                "a released dozer starts a new build immediately");
+            Assert.That(server.Construction.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void ManualMoveAndStop_OnAssignedBuilder_ReleaseItAndFreezeSite()
+        {
+            var server = new MatchServer();
+            SpawnPassiveOpponent(server);
+            server.Economy.SetCredits(PlayerOne, 1_000_000);
+
+            EntityId dozer = SpawnCatalogBuilder(
+                server, 900, new WorldPointMm(20_250, 250));
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 1, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 0, 0),
+                Is.EqualTo(MatchCommandRejection.None));
+            server.ExecuteTicks(3);
+            Assert.That(server.TryGetUnit(dozer, out var driving), Is.True);
+            Assert.That(driving.HasMoveTarget, Is.True, "scenario sanity: driving");
+
+            // Move far outside the work radius — a mid-approach recall.
+            Assert.That(
+                server.TryEnqueueMove(
+                    new CommandHeader(PlayerOne, 2, server.CurrentTick + 1, GameCommandType.Move),
+                    new[] { dozer },
+                    new WorldPointMm(80_000, 80_000),
+                    new FormationSpec(1, 2000, CardinalFacing.North)),
+                Is.EqualTo(MatchCommandRejection.None));
+            server.TickOnce();
+
+            Assert.That(
+                server.Construction.TryGetBuilderActivity(dozer.Value, out _), Is.False,
+                "manual Move away must release the builder");
+            ConstructionSiteState frozen = server.Construction.GetAt(0);
+            Assert.That(frozen.PresentBuilders, Is.EqualTo(0), "the site freezes without a builder");
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 3, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 10, 0),
+                Is.EqualTo(MatchCommandRejection.None),
+                "the released dozer takes a new build");
+
+            // Freeze the new site, let the dozer arrive, then Stop it.
+            // 80 000 mm at 500 mm/tick needs ~220 ticks to reach the pad;
+            // poll until the Building phase instead of a fixed budget.
+            var arrived = false;
+            for (var i = 0; i < 400; i++)
+            {
+                server.TickOnce();
+                if (server.Construction.TryGetBuilderActivity(dozer.Value, out var a) && a == BuilderActivity.Building)
+                {
+                    arrived = true;
+                    break;
+                }
+            }
+            Assert.That(arrived, Is.True, "scenario sanity: dozer must drive in and start building");
+            Assert.That(
+                server.TryEnqueueStop(
+                    new CommandHeader(PlayerOne, 4, server.CurrentTick + 1, GameCommandType.Stop),
+                    new[] { dozer }),
+                Is.EqualTo(MatchCommandRejection.None));
+            server.TickOnce();
+
+            Assert.That(
+                server.Construction.TryGetBuilderActivity(dozer.Value, out _), Is.False,
+                "manual Stop must release the builder");
+            Assert.That(server.Construction.Count, Is.EqualTo(2), "both frozen frames stay in the registry");
+            for (var s = 0; s < server.Construction.Count; s++)
+            {
+                Assert.That(
+                    server.Construction.GetAt(s).PresentBuilders, Is.EqualTo(0),
+                    "every site freezes after the Stop");
+            }
+            Assert.That(
+                server.TryOrderBuild(
+                    new CommandHeader(PlayerOne, 5, server.CurrentTick + 1, GameCommandType.Build),
+                    dozer, new BlueprintId(113), 20, 0),
+                Is.EqualTo(MatchCommandRejection.None),
+                "the stopped dozer takes a new build");
         }
     }
 }

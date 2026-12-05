@@ -427,6 +427,54 @@ namespace GlobalFront.Core.Structures
         }
 
         /// <summary>
+        /// Site a builder is currently bound to, if any. MatchServer uses it
+        /// to decide whether a manual Move keeps the builder inside the work
+        /// radius (continued approach) or takes it out (release).
+        /// Command/tick path only — never called on the construction hot
+        /// loop beyond the draining Execute* gates and TryCancel.
+        /// </summary>
+        public bool TryGetBuilderSite(ulong builderEntityId, out ulong siteEntityId)
+        {
+            if (_fsm.TryGet(builderEntityId, out BuilderRecord record))
+            {
+                siteEntityId = record.SiteEntityId;
+                return true;
+            }
+
+            siteEntityId = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Copies the builder entity ids bound to one site into
+        /// <paramref name="destination"/> and returns how many were written
+        /// (capped by the destination length). MatchServer snapshots the
+        /// bindings before a site leaves the registry (cancel, completion,
+        /// frame death) so the en-route move targets can be released without
+        /// touching the registry hot loop. Zero-GC: no allocation, fixed
+        /// destination.
+        /// </summary>
+        public int CopyBuildersForSite(ulong siteEntityId, Span<ulong> destination)
+        {
+            if (siteEntityId == 0 || destination.Length == 0)
+            {
+                return 0;
+            }
+
+            int copied = 0;
+            for (int i = 0; i < _fsm.Count && copied < destination.Length; i++)
+            {
+                BuilderRecord record = _fsm.GetAt(i);
+                if (record.SiteEntityId == siteEntityId)
+                {
+                    destination[copied++] = record.EntityId;
+                }
+            }
+
+            return copied;
+        }
+
+        /// <summary>
         /// Full reset: every active frame is un-placed, every builder released.
         /// Match-level teardown — not a per-tick path.
         /// </summary>

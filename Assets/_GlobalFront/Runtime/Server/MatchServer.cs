@@ -285,6 +285,13 @@ namespace GlobalFront.Server
         private readonly BuilderTickInput[] _builderInputs =
             new BuilderTickInput[SimulationConstants.MaxUnitsPerMatch];
 
+        /// <summary>Scratch for one site's builder ids (cancel / frame-death paths, zero-GC).</summary>
+        private readonly ulong[] _builderIdsScratch = new ulong[BuilderFsm.MaxBuilders];
+
+        /// <summary>Pre-tick snapshot of all (site, builder) bindings, so completing sites can release en-route move targets after the registry has already unassigned them (zero-GC).</summary>
+        private readonly ulong[] _constructionSnapshotSites = new ulong[ConstructionRegistry.MaxActiveConstructions];
+        private readonly ulong[] _constructionSnapshotBuilders = new ulong[BuilderFsm.MaxBuilders];
+
         /// <summary>
         /// Production subsystem wired into the tick (Step 5.3.2): factories with
         /// their ring queues, created per match for scratch isolation.
@@ -1189,7 +1196,13 @@ namespace GlobalFront.Server
                 if (_units.TryGetValue(new EntityId(site.BuildingEntityId), out var frame) &&
                     !frame.Combat.IsAlive)
                 {
+                    // A collapsing site must not leave its builders driving:
+                    // capture the bindings before TryCancel unassigns them and
+                    // stop any still en-route move target (see TryCancelBuilding).
+                    int collapsingBuilders = _construction.CopyBuildersForSite(
+                        site.BuildingEntityId, _builderIdsScratch);
                     _construction.TryCancel(site.BuildingEntityId, out _);
+                    StopEnRouteBuilders(site.BuildingEntityId, collapsingBuilders);
                     _powerLedger.UnregisterBuilding(site.Owner, site.BuildingEntityId);
                     _pendingFactoryExitPoints.Remove(site.BuildingEntityId);
                 }
@@ -1198,6 +1211,22 @@ namespace GlobalFront.Server
             if (_construction.Count == 0)
             {
                 return;
+            }
+
+            // Snapshot every (site, builder) binding before AdvanceTick:
+            // completion unassigns inside the registry, so the en-route move
+            // targets can only be released from a pre-tick copy.
+            int snapshotPairs = 0;
+            for (var s = 0; s < _construction.Count; s++)
+            {
+                ulong siteId = _construction.GetAt(s).BuildingEntityId;
+                int copied = _construction.CopyBuildersForSite(siteId, _builderIdsScratch);
+                for (var b = 0; b < copied && snapshotPairs < _constructionSnapshotSites.Length; b++)
+                {
+                    _constructionSnapshotSites[snapshotPairs] = siteId;
+                    _constructionSnapshotBuilders[snapshotPairs] = _builderIdsScratch[b];
+                    snapshotPairs++;
+                }
             }
 
             var count = 0;
@@ -1212,6 +1241,7 @@ namespace GlobalFront.Server
             for (var index = 0; index < result.CompletedCount; index++)
             {
                 ulong buildingEntityId = _construction.GetCompletedBuildingEntityId(index);
+                StopCompletedSiteBuilders(buildingEntityId, snapshotPairs);
                 if (_units.TryGetValue(new EntityId(buildingEntityId), out var building))
                 {
                     _powerLedger.NotifyBuildingCompleted(building.Combat.Owner, buildingEntityId);
@@ -2309,10 +2339,23 @@ namespace GlobalFront.Server
                 return false;
             }
 
+            // Capture the bindings before TryCancel releases them: a builder
+            // still driving to the cancelled site must stop, otherwise it
+            // would arrive at an empty pad and keep its stale move target.
+            // Every captured builder's move target can only be the
+            // construction approach — manual Move/Attack/Stop release the
+            // binding first (ExecuteMove/ExecuteAttack/ExecuteStop) — so an
+            // unconditional stop is exactly the "target belonged to the
+            // site" check, with no stale-tag guessing.
+            int cancellingBuilders = _construction.CopyBuildersForSite(
+                buildingEntityId, _builderIdsScratch);
+
             if (!_construction.TryCancel(buildingEntityId, out refundCost))
             {
                 return false;
             }
+
+            StopEnRouteBuilders(buildingEntityId, cancellingBuilders);
 
             _powerLedger.UnregisterBuilding(player, buildingEntityId);
             _pendingFactoryExitPoints.Remove(buildingEntityId);
@@ -2354,7 +2397,139 @@ namespace GlobalFront.Server
                 return BuilderAssignmentRejection.SiteUnknown;
             }
 
-            return _construction.AssignBuilder(builderEntityId, kind, siteEntityId);
+            var assignment = _construction.AssignBuilder(builderEntityId, kind, siteEntityId);
+            if (assignment == BuilderAssignmentRejection.None)
+            {
+                DriveBuilderToSite(builder, site);
+            }
+
+            return assignment;
+        }
+
+        /// <summary>
+        /// Hands the freshly assigned builder its approach order (fix for the
+        /// stranded-dozer live failure): a builder outside the work radius
+        /// drives to the footprint edge on its own side; a builder already
+        /// inside stands still and builds. Never throws — the tick must not
+        /// be poisoned by an order, and zero-GC: pure integer arithmetic.
+        /// </summary>
+        private static void DriveBuilderToSite(UnitRecord builder, ConstructionSiteState site)
+        {
+            // An immobile record must never receive a move target: MoveUnits
+            // would ask PlanarMovement for a zero stride (see ExecuteMove).
+            if (builder.SpeedMmPerTick <= 0)
+            {
+                builder.HasMoveTarget = false;
+                return;
+            }
+
+            // Already at the pad — no zero-step move, the FSM starts
+            // contributing on the next tick.
+            if (CombatMath.IsWithinRange(
+                    builder.Position, site.Center, ConstructionRegistry.DefaultBuildWorkRadiusMm))
+            {
+                builder.HasMoveTarget = false;
+                builder.Combat.ClearTarget();
+                builder.AutoAcquireEnemies = false;
+                return;
+            }
+
+            WorldPointMm approach = ComputeBuilderApproachPoint(site, builder.Position);
+            // Defensive: approach == current position would arm a zero-length
+            // drive; the radius gate above already filters this case for any
+            // realistic footprint, but the check keeps the invariant local.
+            if (approach == builder.Position)
+            {
+                builder.HasMoveTarget = false;
+                return;
+            }
+
+            builder.HasMoveTarget = true;
+            builder.MoveTarget = approach;
+            builder.Combat.ClearTarget();
+            builder.AutoAcquireEnemies = false;
+        }
+
+        /// <summary>
+        /// Approach point on the builder's side of the frame, just outside
+        /// the footprint, guaranteed strictly inside the work radius. The
+        /// ray from the snapped centre through the builder is clipped to
+        /// (half-diagonal + margin): the margin keeps the dozer out of the
+        /// frame, the clamp keeps the whole point inside 15 000 mm even for
+        /// a footprint whose diagonal alone would exceed it. Integer math
+        /// only — no float, no allocation.
+        /// </summary>
+        private static WorldPointMm ComputeBuilderApproachPoint(
+            ConstructionSiteState site, WorldPointMm builderPosition)
+        {
+            WorldPointMm center = site.Center;
+            long dx = (long)builderPosition.X - center.X;
+            long dz = (long)builderPosition.Z - center.Z;
+            if (dx == 0 && dz == 0)
+            {
+                return center;
+            }
+
+            long distance = CombatMath.IntegerSqrt((ulong)(dx * dx + dz * dz));
+            if (distance <= 0)
+            {
+                return center;
+            }
+
+            long halfWidth = site.Footprint.WidthMm / 2;
+            long halfLength = site.Footprint.LengthMm / 2;
+            long halfDiagonal = CombatMath.IntegerSqrt(
+                (ulong)(halfWidth * halfWidth + halfLength * halfLength));
+            const int EdgeMarginMm = 1500;
+            long approachDistance = halfDiagonal + EdgeMarginMm;
+            // Strictly inside the 15 000 mm radius with 1 000 mm of slack
+            // for integer-truncation rounding on the scaled point.
+            const int MaxApproachDistanceMm =
+                ConstructionRegistry.DefaultBuildWorkRadiusMm - 1000;
+            if (approachDistance > MaxApproachDistanceMm)
+            {
+                approachDistance = MaxApproachDistanceMm;
+            }
+
+            long approachX = center.X + dx * approachDistance / distance;
+            long approachZ = center.Z + dz * approachDistance / distance;
+            return new WorldPointMm((int)approachX, (int)approachZ);
+        }
+
+        /// <summary>
+        /// Releases the en-route move targets of the builders captured in
+        /// <see cref="_builderIdsScratch" before their site left the registry
+        /// (cancel or collapsed frame). Builders already arrived hold
+        /// <c>HasMoveTarget == false</c>, so the clear is a no-op for them.
+        /// </summary>
+        private void StopEnRouteBuilders(ulong siteEntityId, int builderCount)
+        {
+            for (var i = 0; i < builderCount; i++)
+            {
+                if (_units.TryGetValue(new EntityId(_builderIdsScratch[i]), out var record))
+                {
+                    record.HasMoveTarget = false;
+                }
+            }
+
+            _ = siteEntityId;
+        }
+
+        /// <summary>
+        /// Releases the en-route move targets of one completing site from
+        /// the pre-tick snapshot (see <see cref="AdvanceConstruction"/>).
+        /// </summary>
+        private void StopCompletedSiteBuilders(ulong completedSiteId, int snapshotPairs)
+        {
+            for (var p = 0; p < snapshotPairs; p++)
+            {
+                if (_constructionSnapshotSites[p] == completedSiteId &&
+                    _units.TryGetValue(
+                        new EntityId(_constructionSnapshotBuilders[p]), out var record))
+                {
+                    record.HasMoveTarget = false;
+                }
+            }
         }
 
         public bool TryGetUnit(EntityId entity, out ServerUnitSnapshot snapshot)
@@ -2662,11 +2837,47 @@ namespace GlobalFront.Server
                     continue;
                 }
 
+                // A manual march away from the pad releases the builder: the
+                // site freezes (contract of ConstructionRegistry) and the
+                // dozer becomes orderable for a fresh build. A move staying
+                // inside the work radius is a continued approach, not a
+                // recall — the baseline FullCycle pattern (assign, then steer
+                // to the pad) keeps working; only leaving the radius recalls.
+                ReleaseBuilderForManualMove(record, slot.Destination);
+
                 record.HasMoveTarget = true;
                 record.MoveTarget = slot.Destination;
                 record.Combat.ClearTarget();
                 record.AutoAcquireEnemies = false;
             }
+        }
+
+        /// <summary>
+        /// Releases an assigned builder for a manual Move whose destination
+        /// leaves the construction work radius. Tick-safe, zero-GC.
+        /// </summary>
+        private void ReleaseBuilderForManualMove(UnitRecord record, WorldPointMm destination)
+        {
+            ulong builderId = record.Combat.Entity.Value;
+            if (!_construction.TryGetBuilderActivity(builderId, out _))
+            {
+                return;
+            }
+
+            if (_construction.TryGetBuilderSite(builderId, out ulong siteId) &&
+                _construction.TryGet(siteId, out var site))
+            {
+                if (!CombatMath.IsWithinRange(
+                        destination, site.Center, ConstructionRegistry.DefaultBuildWorkRadiusMm))
+                {
+                    _construction.UnassignBuilder(builderId);
+                }
+
+                return;
+            }
+
+            // Orphaned binding (site already gone): release defensively.
+            _construction.UnassignBuilder(builderId);
         }
 
         private void ExecuteAttack(ScheduledCommand command)
@@ -2678,6 +2889,13 @@ namespace GlobalFront.Server
                     !record.Combat.IsAlive)
                 {
                     continue;
+                }
+
+                // Combat takes the dozer off the pad: release the site so it
+                // freezes and the builder can be ordered to a fresh build.
+                if (_construction.TryGetBuilderActivity(record.Combat.Entity.Value, out _))
+                {
+                    _construction.UnassignBuilder(record.Combat.Entity.Value);
                 }
 
                 record.HasMoveTarget = false;
@@ -2695,6 +2913,13 @@ namespace GlobalFront.Server
                     !record.Combat.IsAlive)
                 {
                     continue;
+                }
+
+                // Stop recalls the builder (same as Attack): the site freezes
+                // instead of silently resuming under a stopped dozer.
+                if (_construction.TryGetBuilderActivity(record.Combat.Entity.Value, out _))
+                {
+                    _construction.UnassignBuilder(record.Combat.Entity.Value);
                 }
 
                 record.HasMoveTarget = false;
