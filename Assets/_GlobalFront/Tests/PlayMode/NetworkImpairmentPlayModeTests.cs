@@ -705,6 +705,158 @@ namespace GlobalFront.Tests.PlayMode
         }
 
         /// <summary>
+        /// Asymmetric Case A: only the server socket is closed; the client
+        /// notices via LiteNetLib disconnect (no local Drop) and must reach
+        /// Accepted -> Resync -> Countdown -> Connected. Regression for the
+        /// reconnect hang where the client sat on the pause overlay forever.
+        /// </summary>
+        [UnityTest]
+        public IEnumerator Asymmetric_ServerOnlyClosed_ReconnectsToConnected()
+        {
+            StartServer(packetLoss: false, 0, latency: false);
+            var session = CreateClient(packetLoss: false, 0, latency: false);
+            var sessionB = CreateClient(packetLoss: false, 0, latency: false);
+            session.Connect("127.0.0.1", _serverPort);
+            sessionB.Connect("127.0.0.1", _serverPort);
+            yield return WaitFor(
+                () => { PumpClients(); return session.IsConnected && sessionB.IsConnected; },
+                HandshakeTimeoutSeconds,
+                "both clients must handshake before the asymmetric break");
+            var player = session.Endpoint.Player;
+            var otherPlayer = sessionB.Endpoint.Player;
+            Assert.That(player.IsValid && otherPlayer.IsValid && player != otherPlayer, Is.True);
+            var specs = new[]
+            {
+                new UnitSpawnSpec(player, new WorldPointMm(0, 0), 350, false),
+                new UnitSpawnSpec(otherPlayer, new WorldPointMm(20_000, 0), 350, false)
+            };
+            Assert.That(_server.Host.TryStartSessionMatch(_server.Match, new MatchConfig(StandardStats, specs), out _), Is.True);
+            yield return WaitFor(
+                () => { _server.Host.TickOnce(); PumpClients(); return session.World.LiveCount == 2 && sessionB.World.LiveCount == 2 && session.Receiver.State == ReplicationReceiverState.Streaming && sessionB.Receiver.State == ReplicationReceiverState.Streaming; },
+                BaselineTimeoutSeconds,
+                "both clients must install the baseline before the break");
+            var entity = FindOwnedUnit(session.World, player);
+            var sessionId = session.Endpoint.Session;
+            var sawAccepted = false;
+            var sawResync = false;
+            var sawCountdown = false;
+            var sawConnected = false;
+            session.Endpoint.ReconnectResponseReceived += r => { if (r.Result == ReconnectResult.Accepted) sawAccepted = true; };
+            session.ReconnectCoordinator.StateChanged += s =>
+            {
+                if (s == ClientReconnectState.Resyncing) sawResync = true;
+                if (s == ClientReconnectState.Countdown) sawCountdown = true;
+                if (s == ClientReconnectState.Connected) sawConnected = true;
+            };
+            _serverCarrier.CloseConnection(GetServerConnectionId(_server, sessionId), TransportDisconnectReason.TransportLost);
+            yield return WaitFor(
+                () => { PumpClients(); return session.ReconnectCoordinator.State == ClientReconnectState.Reconnecting || sawAccepted || sawResync; },
+                ReconnectFsmTimeoutSeconds,
+                "the client must notice the server-only close and enter reconnect");
+            yield return WaitFor(
+                () => { _server.Host.TickOnce(); PumpClients(); return session.ReconnectCoordinator.State == ClientReconnectState.Connected && ! _server.Host.IsPaused; },
+                HandshakeTimeoutSeconds,
+                () => $"Case A must reach Connected; accepted={sawAccepted} resync={sawResync} countdown={sawCountdown} connected={sawConnected} " + DescribeReconnect(session, 0, sawAccepted, ReconnectResult.Accepted) + DescribeServerSession(sessionId));
+            Assert.That(sawAccepted, Is.True, "Accepted must arrive");
+            Assert.That(sawResync, Is.True, "Resync must be observed");
+            Assert.That(sawCountdown, Is.True, "Countdown must be observed");
+            Assert.That(sawConnected, Is.True, "Connected must be observed after countdown");
+            Assert.That(session.Endpoint.Session, Is.EqualTo(sessionId));
+            Assert.That(session.Endpoint.Player, Is.EqualTo(player));
+            Assert.That(session.World.LiveCount, Is.EqualTo(2));
+            Assert.That(session.ReconnectCoordinator.State, Is.Not.EqualTo(ClientReconnectState.Terminated));
+            Assert.That(sessionB.IsConnected, Is.True);
+        }
+
+        /// <summary>
+        /// Asymmetric Case B: only the client socket is closed while the
+        /// server still holds the session Connected. The client reconnects
+        /// from the same NetManager (same local UDP port), so LiteNetLib
+        /// will not raise a second parallel NetPeer for the same endpoint
+        /// while the old peer is alive: attempts expire on ConnectTimeout
+        /// until the server detaches the old socket on IdleTimeout, and only
+        /// then does an attempt reach Accepted. InvalidState shows up when
+        /// the local port changes or over VirtualNetworkPipe, not on one
+        /// NetManager. The coordinator walks Resync -> Countdown -> Connected.
+        /// </summary>
+        [UnityTest]
+        public IEnumerator Asymmetric_ClientOnlyDropped_RecoversAfterServerIdleTimeout()
+        {
+            StartServer(packetLoss: false, 0, latency: false);
+            var session = CreateClient(packetLoss: false, 0, latency: false);
+            var sessionB = CreateClient(packetLoss: false, 0, latency: false);
+            var clientCarrier = (LiteNetLibCarrier)session.Carrier;
+            session.Connect("127.0.0.1", _serverPort);
+            sessionB.Connect("127.0.0.1", _serverPort);
+            yield return WaitFor(
+                () => { PumpClients(); return session.IsConnected && sessionB.IsConnected; },
+                HandshakeTimeoutSeconds,
+                "both clients must handshake before the break");
+            var player = session.Endpoint.Player;
+            var otherPlayer = sessionB.Endpoint.Player;
+            Assert.That(player.IsValid && otherPlayer.IsValid && player != otherPlayer, Is.True);
+            var specs = new[]
+            {
+                new UnitSpawnSpec(player, new WorldPointMm(0, 0), 350, false),
+                new UnitSpawnSpec(otherPlayer, new WorldPointMm(20_000, 0), 350, false)
+            };
+            Assert.That(_server.Host.TryStartSessionMatch(_server.Match, new MatchConfig(StandardStats, specs), out _), Is.True);
+            yield return WaitFor(
+                () => { _server.Host.TickOnce(); PumpClients(); return session.World.LiveCount == 2 && sessionB.World.LiveCount == 2 && session.Receiver.State == ReplicationReceiverState.Streaming && sessionB.Receiver.State == ReplicationReceiverState.Streaming; },
+                BaselineTimeoutSeconds,
+                "both clients must install the baseline before the break");
+            var sessionId = session.Endpoint.Session;
+            var sawAccepted = false;
+            var sawResync = false;
+            var sawCountdown = false;
+            var sawConnected = false;
+            session.Endpoint.ReconnectResponseReceived += r => { if (r.Result == ReconnectResult.Accepted) sawAccepted = true; };
+            session.ReconnectCoordinator.StateChanged += s =>
+            {
+                if (s == ClientReconnectState.Resyncing) sawResync = true;
+                if (s == ClientReconnectState.Countdown) sawCountdown = true;
+                if (s == ClientReconnectState.Connected) sawConnected = true;
+            };
+            // Hide the Disconnect packet: with 100% loss the server never sees
+            // the client close and keeps the session Connected.
+            clientCarrier.ConfigureSimulation(packetLoss: true, 100, latency: true, MinLatencyMs, MaxLatencyMs);
+            _serverCarrier.ConfigureSimulation(packetLoss: true, 100, latency: true, MinLatencyMs, MaxLatencyMs);
+            session.Endpoint.DropConnection(TransportDisconnectReason.TransportLost);
+            // Hold 100% loss (< ReconnectRetryIntervalMs = 500 ms) so the LiteNetLib
+            // worker thread reliably attempts and drops RemoteConnectionClose while
+            // the client is in Reconnecting; without the hold the server sees the
+            // close before loss applies and no longer holds the old socket.
+            var dropHoldDeadline = Time.realtimeSinceStartup + 0.18f;
+            while (Time.realtimeSinceStartup < dropHoldDeadline)
+            {
+                PumpClients();
+                yield return null;
+            }
+            clientCarrier.ConfigureSimulation(packetLoss: false, 0, latency: false, MinLatencyMs, MaxLatencyMs);
+            _serverCarrier.ConfigureSimulation(packetLoss: false, 0, latency: false, MinLatencyMs, MaxLatencyMs);
+            yield return WaitFor(
+                () => { PumpClients(); return session.ReconnectCoordinator.State == ClientReconnectState.Reconnecting || session.ReconnectAttemptCount >= 1; },
+                ReconnectFsmTimeoutSeconds,
+                "the client must enter Reconnecting right after its own drop");
+            Assert.That(_server.Host.TryGetSession(sessionId, out var r) && r.State == SessionState.Connected, Is.True,
+                $"server must still hold the old socket while the client drops: {DescribeServerSession(sessionId)}");
+            yield return WaitFor(
+                () => { _server.Host.TickOnce(); PumpClients(); return session.ReconnectCoordinator.State == ClientReconnectState.Connected && ! _server.Host.IsPaused; },
+                HandshakeTimeoutSeconds,
+                () => $"Case B must recover after the server IdleTimeout detach; accepted={sawAccepted} resync={sawResync} countdown={sawCountdown} " + DescribeReconnect(session, 0, sawAccepted, ReconnectResult.Accepted) + DescribeServerSession(sessionId));
+            Assert.That(sawAccepted, Is.True);
+            Assert.That(sawResync, Is.True);
+            Assert.That(sawCountdown, Is.True);
+            Assert.That(sawConnected, Is.True);
+            Assert.That(session.ReconnectAttemptCount, Is.GreaterThanOrEqualTo(1), "the client must have spent at least one reconnect attempt before Connected");
+            Assert.That(session.Endpoint.Session, Is.EqualTo(sessionId));
+            Assert.That(session.Endpoint.Player, Is.EqualTo(player));
+            Assert.That(session.World.LiveCount, Is.EqualTo(2));
+            Assert.That(session.ReconnectCoordinator.State, Is.Not.EqualTo(ClientReconnectState.Terminated));
+            Assert.That(sessionB.IsConnected, Is.True);
+        }
+
+        /// <summary>
         /// Raises server-to-client loss to 100% for a short pulse and proves
         /// the live client stops applying state, then restores the scenario
         /// rate and proves replication resumes. This is the in-test witness

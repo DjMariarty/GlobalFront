@@ -289,6 +289,11 @@ namespace GlobalFront.Client
             _lastCountdownPumpMs = 0;
             _hasReconnectAttempt = false;
             ReconnectAttemptCount = 0;
+            // Rare event only (not steady-state): the allocator may run here.
+            var liteDetail = (_carrier is LiteNetLibCarrier liteCar && liteCar.LastDisconnectReason != null)
+                ? liteCar.LastDisconnectReason
+                : "?";
+            UnityEngine.Debug.Log($"[GlobalFront] connection lost: reason={reason} lite={liteDetail}");
             ReconnectCoordinator.OnTransportDisconnected(reason);
             Disconnected?.Invoke(reason);
         }
@@ -301,6 +306,7 @@ namespace GlobalFront.Client
             _lastCountdownPumpMs = 0;
             _hasReconnectAttempt = false;
             ReconnectAttemptCount = 0;
+            UnityEngine.Debug.Log($"[GlobalFront] session terminated: reason={reason}");
             ReconnectCoordinator.OnSessionTerminated(reason);
             Disconnected?.Invoke(reason);
         }
@@ -337,6 +343,8 @@ namespace GlobalFront.Client
 
         private void OnReconnectResponse(ReconnectResponse response)
         {
+            // Rare event only (one per reconnect attempt).
+            UnityEngine.Debug.Log($"[GlobalFront] reconnect response: result={response.Result}");
             ReconnectCoordinator.OnReconnectResponse(in response);
             if (response.Result == ReconnectResult.Accepted)
             {

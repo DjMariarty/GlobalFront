@@ -438,6 +438,7 @@ namespace GlobalFront.DedicatedServer
         /// </summary>
         private void OnHostSessionTerminated(SessionId session, TransportDisconnectReason reason)
         {
+            UnityEngine.Debug.Log($"[GlobalFront] server session terminated: session={session} reason={reason}");
             _transportHost?.DetachSession(session, reason);
         }
 
@@ -451,6 +452,7 @@ namespace GlobalFront.DedicatedServer
         /// </summary>
         private void OnSessionDetached(SessionId session, TransportDisconnectReason reason)
         {
+            UnityEngine.Debug.Log($"[GlobalFront] server session detached: session={session} reason={reason}");
             if (_host == null || _host.ActiveSessionMatch.IsValid)
             {
                 return;

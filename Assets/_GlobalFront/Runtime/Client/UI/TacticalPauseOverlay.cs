@@ -124,6 +124,44 @@ namespace GlobalFront.Client.UI
         }
 
         /// <summary>
+        /// Shows the terminal session text. Shown once on
+        /// <see cref="ClientReconnectState.Terminated"; never overwritten by
+        /// the reconnecting text.
+        /// </summary>
+        public void UpdateTerminatedState(PlayerId player)
+        {
+            PausingPlayer = player;
+            _cachedPausingPlayer = player;
+            Message = player.IsValid
+                ? $"Сессия завершена: Игрок {player} отключился. Переподключение невозможно."
+                : "Сессия завершена. Переподключение невозможно.";
+            if (_messageText != null)
+            {
+                _messageText.text = Message;
+            }
+            if (_cachedTimerSeconds != -1)
+            {
+                _cachedTimerSeconds = -1;
+                TimerText = string.Empty;
+                if (_timerText != null)
+                {
+                    _timerText.text = TimerText;
+                }
+            }
+            CountdownSecondsRemaining = 0;
+            if (_cachedCountdownSeconds != -1 || !string.IsNullOrEmpty(CountdownBannerText))
+            {
+                _cachedCountdownSeconds = -1;
+                CountdownBannerText = string.Empty;
+                if (_countdownBannerText != null)
+                {
+                    _countdownBannerText.text = CountdownBannerText;
+                }
+            }
+            SetVisible(true);
+        }
+
+        /// <summary>
         /// Synchronizes this overlay view directly from a <see cref="NetworkMatchHudState"/>.
         /// </summary>
         public void UpdateFromState(NetworkMatchHudState state)
@@ -134,7 +172,7 @@ namespace GlobalFront.Client.UI
                 return;
             }
 
-            var shouldBeVisible = state.IsTacticalPauseActive || state.IsResumeCountdownActive;
+            var shouldBeVisible = state.IsTacticalPauseActive || state.IsResumeCountdownActive || state.IsSessionTerminated;
             SetVisible(shouldBeVisible);
 
             if (!shouldBeVisible)
@@ -142,7 +180,11 @@ namespace GlobalFront.Client.UI
                 return;
             }
 
-            if (state.IsTacticalPauseActive)
+            if (state.IsSessionTerminated)
+            {
+                UpdateTerminatedState(state.PausingPlayer);
+            }
+            else if (state.IsTacticalPauseActive)
             {
                 UpdatePauseState(state.PausingPlayer, state.RemainingGraceSeconds);
             }

@@ -480,6 +480,24 @@ namespace GlobalFront.Server.Transport
                             Match = response.Match;
                         }
                     }
+                    else if (_connectingViaReconnect)
+                    {
+                        // Fail the attempt now instead of idling the full
+                        // ConnectTimeoutMs (2000 ms). InvalidState means the
+                        // server still holds the old socket; waiting it out
+                        // starved the retry policy (500 ms backoff) during
+                        // the server's IdleTimeout (5000 ms) window. Terminal
+                        // results (Denied / InvalidSecret / SessionNotFound /
+                        // GraceExpired / MatchFinished) close the same way —
+                        // the coordinator terminates from the event below and
+                        // no retry is armed. The queued Disconnected drained
+                        // next pump is a no-op (state is already Disconnected),
+                        // exactly like the timeout path in Pump.
+                        _connectingViaReconnect = false;
+                        State = ClientTransportState.Disconnected;
+                        _carrier.CloseConnection(
+                            _connectionId, TransportDisconnectReason.Timeout);
+                    }
                     ReconnectResponseReceived?.Invoke(response);
                 }
                 return;

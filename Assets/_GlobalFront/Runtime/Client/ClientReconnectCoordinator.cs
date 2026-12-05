@@ -195,6 +195,15 @@ namespace GlobalFront.Client
                 _replicationReceiver?.PrepareForResync(response.ActiveKeyframeSeq);
                 ResyncStarted?.Invoke(response.ActiveKeyframeSeq);
                 SetState(ClientReconnectState.Resyncing);
+                // Snapshot (sequenced) can overtake Control (reliable-ordered):
+                // the keyframe may already be installed before Accepted.
+                // Bridge.Prepare preserves it; go straight to countdown.
+                if (_replicationReceiver != null &&
+                    _replicationReceiver.CurrentKeyframeSeq == response.ActiveKeyframeSeq &&
+                    _replicationReceiver.IsWorldUsable)
+                {
+                    OnKeyframeInstalled();
+                }
             }
             else if (response.Result == ReconnectResult.InvalidState)
             {

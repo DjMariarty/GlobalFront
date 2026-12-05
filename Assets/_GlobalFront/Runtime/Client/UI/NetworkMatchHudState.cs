@@ -86,6 +86,13 @@ namespace GlobalFront.Client.UI
         public bool IsResumeCountdownActive { get; set; }
 
         /// <summary>
+        /// True when the session ended terminally (no reconnect will come).
+        /// The overlay keeps showing the terminated text instead of the
+        /// reconnecting text.
+        /// </summary>
+        public bool IsSessionTerminated { get; set; }
+
+        /// <summary>
         /// Countdown seconds remaining (5, 4, 3, 2, 1).
         /// </summary>
         public int CountdownSecondsRemaining { get; set; }
@@ -113,6 +120,7 @@ namespace GlobalFront.Client.UI
             PausingPlayer = default;
             RemainingGraceSeconds = DefaultGraceSeconds;
             IsResumeCountdownActive = false;
+            IsSessionTerminated = false;
             CountdownSecondsRemaining = 0;
         }
 

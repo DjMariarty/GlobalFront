@@ -107,6 +107,12 @@ namespace GlobalFront.Server.Transport
         /// <summary>Diagnostics: last LiteNetLib disconnect reason (if any).</summary>
         public string LastDisconnectReason;
 
+        /// <summary>Diagnostics: stale peer callbacks ignored by generation check (peer.Id reuse).</summary>
+        public int StalePeerCallbacksIgnored;
+
+        /// <summary>Diagnostics: ConnectToServer calls that got no peer from LiteNetLib.</summary>
+        public int ConnectNullPeers;
+
         /// <summary>Diagnostics: connection requests observed by the listener.</summary>
         public int ConnectionRequestsSeen;
 
@@ -240,10 +246,47 @@ namespace GlobalFront.Server.Transport
                 StartWorker();
             }
 
-            var peer = _manager.Connect(host, port, ConnectKey);
+            NetPeer peer = null;
+            // LiteNetLib may refuse the connect (dead manager, disposed peer)
+            // instead of throwing; the endpoint's connect timeout then owns
+            // the retry, so the carrier must still hand out a generation id.
+            try
+            {
+                peer = _manager.Connect(host, port, ConnectKey);
+            }
+            catch (System.Exception)
+            {
+                peer = null;
+            }
+
             lock (_peerGate)
             {
                 _clientConnectionId = _nextConnectionId++;
+                if (peer == null)
+                {
+                    ConnectNullPeers++;
+                    _metrics.DroppedMalformed++;
+                    return _clientConnectionId;
+                }
+
+                // Peer.Id is reused across generations on one NetManager (a
+                // client reconnects with Id 0). A leftover generation for the
+                // same Id must not coexist with the fresh one — free its
+                // per-connection state (fragment assembly) before the reverse
+                // map is overwritten below.
+                if (_peerToConnection.TryGetValue(peer.Id, out int staleConnection) &&
+                    staleConnection != _clientConnectionId &&
+                    _connectionToPeer.ContainsKey(staleConnection))
+                {
+                    if (_snapshotStates.TryGetValue(staleConnection, out var staleState))
+                    {
+                        staleState.Assembler.Reset();
+                        staleState.SeqByMessageId.Clear();
+                        _snapshotStates.Remove(staleConnection);
+                    }
+                    _connectionToPeer.Remove(staleConnection);
+                }
+
                 _connectionToPeer[_clientConnectionId] = peer;
                 _peerToConnection[peer.Id] = _clientConnectionId;
                 _peerLimiters[peer.Id] = new RateLimiter();
@@ -438,8 +481,14 @@ namespace GlobalFront.Server.Transport
         private void RemovePeerState(int peerId, int connectionId)
         {
             _connectionToPeer.Remove(connectionId);
-            _peerToConnection.Remove(peerId);
-            _peerLimiters.Remove(peerId);
+            // Peer.Id is reused across generations: closing a stale
+            // generation must not delete the fresh generation's reverse map
+            // or limiter (same Id, different connectionId).
+            if (_peerToConnection.TryGetValue(peerId, out int mapped) && mapped == connectionId)
+            {
+                _peerToConnection.Remove(peerId);
+                _peerLimiters.Remove(peerId);
+            }
             if (_snapshotStates.TryGetValue(connectionId, out var snapshotState))
             {
                 // A partial C2 group holds pooled fragment slices. Dropping the
@@ -557,16 +606,26 @@ namespace GlobalFront.Server.Transport
             int connectionId;
             lock (_peerGate)
             {
-                // The accepted peer materializes: its reservation becomes a
-                // real mapping (released per peer, never by bulk counter).
-                _pendingAdmissions.Remove(peer.Id);
-
                 if (_peerToConnection.TryGetValue(peer.Id, out connectionId))
                 {
+                    // Peer.Id is reused across generations (client Id 0).
+                    // A lagging connect for a dead instance must not confirm
+                    // the fresh generation.
+                    if (!_connectionToPeer.TryGetValue(connectionId, out NetPeer current) ||
+                        !object.ReferenceEquals(current, peer))
+                    {
+                        StalePeerCallbacksIgnored++;
+                        return;
+                    }
+
                     // Client-side connection confirmed.
+                    _pendingAdmissions.Remove(peer.Id);
                 }
                 else
                 {
+                    // The accepted peer materializes: its reservation becomes a
+                    // real mapping (released per peer, never by bulk counter).
+                    _pendingAdmissions.Remove(peer.Id);
                     connectionId = _nextConnectionId++;
                     _connectionToPeer[connectionId] = peer;
                     _peerToConnection[peer.Id] = connectionId;
@@ -593,6 +652,17 @@ namespace GlobalFront.Server.Transport
                     // released): free exactly THIS peer's reservation and
                     // nothing else, so churn cannot shift capacity.
                     _pendingAdmissions.Remove(peer.Id);
+                    return;
+                }
+
+                // Peer.Id is reused across generations on the same NetManager
+                // (client reconnects with Id 0). A lagging disconnect for the
+                // dead instance must not delete the fresh generation's maps —
+                // that turned Accepted into DroppedBadToken and looped forever.
+                if (!_connectionToPeer.TryGetValue(connectionId, out NetPeer current) ||
+                    !object.ReferenceEquals(current, peer))
+                {
+                    StalePeerCallbacksIgnored++;
                     return;
                 }
 
@@ -634,6 +704,17 @@ namespace GlobalFront.Server.Transport
                 if (!_peerToConnection.TryGetValue(peer.Id, out connectionId))
                 {
                     _metrics.DroppedBadToken++;
+                    reader.Recycle();
+                    return;
+                }
+
+                // Same generation check as the disconnect path: packets
+                // from a dead instance with a reused Id are stale.
+                if (!_connectionToPeer.TryGetValue(connectionId, out NetPeer current) ||
+                    !object.ReferenceEquals(current, peer))
+                {
+                    _metrics.DroppedBadToken++;
+                    StalePeerCallbacksIgnored++;
                     reader.Recycle();
                     return;
                 }

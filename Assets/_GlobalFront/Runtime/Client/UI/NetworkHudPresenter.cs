@@ -320,6 +320,7 @@ namespace GlobalFront.Client.UI
 
                 case ClientReconnectState.Reconnecting:
                 case ClientReconnectState.Resyncing:
+                    _state.IsSessionTerminated = false;
                     _state.IsTacticalPauseActive = true;
                     if (_host == null)
                     {
@@ -343,6 +344,7 @@ namespace GlobalFront.Client.UI
                     break;
 
                 case ClientReconnectState.Connected:
+                    _state.IsSessionTerminated = false;
                     _state.IsResumeCountdownActive = false;
                     _state.CountdownSecondsRemaining = 0;
                     if (_coordinator.PlayerId.IsValid)
@@ -355,6 +357,26 @@ namespace GlobalFront.Client.UI
                         _state.IsTacticalPauseActive = false;
                         _overlay?.Hide();
                     }
+                    break;
+
+                case ClientReconnectState.Terminated:
+                    // Terminal: no reconnect will come. Stop showing the
+                    // reconnecting text (the playtest hang: the overlay kept
+                    // "переподключается" forever after the socket closed).
+                    _state.IsSessionTerminated = true;
+                    _state.IsTacticalPauseActive = true;
+                    _state.IsResumeCountdownActive = false;
+                    _state.CountdownSecondsRemaining = 0;
+                    if (_coordinator.PlayerId.IsValid)
+                    {
+                        _state.PausingPlayer = _coordinator.PlayerId;
+                        SetSlotStatus(_coordinator.PlayerId, SlotStatus.Abandoned);
+                    }
+                    if (_overlay != null)
+                    {
+                        _overlay.UpdateTerminatedState(_state.PausingPlayer);
+                    }
+                    Debug.Log($"[GlobalFront] session terminated: player={_state.PausingPlayer}");
                     break;
             }
         }

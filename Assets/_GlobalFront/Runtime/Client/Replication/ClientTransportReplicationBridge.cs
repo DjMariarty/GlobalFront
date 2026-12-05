@@ -676,6 +676,23 @@ namespace GlobalFront.Client.Replication
         /// </summary>
         public void PrepareForResync(ushort activeKeyframeSeq)
         {
+            // The keyframe rides Snapshot (sequenced) while Accepted rides
+            // Control (reliable-ordered): fragments can land before Accepted.
+            // A fully assembled early keyframe must survive Prepare —
+            // resetting here wiped the world the coordinator is waiting for.
+            if (_assembledKeyframeSeq == activeKeyframeSeq &&
+                _receiver.CurrentKeyframeSeq == activeKeyframeSeq &&
+                _receiver.IsWorldUsable)
+            {
+                ResetAssembly();
+                return;
+            }
+
+            // A partial (incomplete) early assembly is discarded unconditionally:
+            // keeping it would let a resent first slice be dropped as a duplicate
+            // and the group could never complete. If this early keyframe is
+            // truly lost, ReplicationReceiverFSM will re-request it via
+            // SnapshotRequest, so resetting here is always safe.
             ResetAssembly();
             _assembledKeyframeSeq = (ushort)(activeKeyframeSeq == 0 ? 0 : activeKeyframeSeq - 1);
             _receiver.PrepareForResync(activeKeyframeSeq);
