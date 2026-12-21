@@ -776,6 +776,17 @@ namespace GlobalFront.Server
                 return SessionCommandResult.Rejected(rejection);
             }
 
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
+            }
+
             return SessionCommandResult.FromMatch(
                 _server.TryEnqueueMove(header, entities, destination, formation));
         }
@@ -793,6 +804,17 @@ namespace GlobalFront.Server
                 return SessionCommandResult.Rejected(rejection);
             }
 
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
+            }
+
             return SessionCommandResult.FromMatch(
                 _server.TryEnqueueAttack(header, attackers, target));
         }
@@ -804,6 +826,17 @@ namespace GlobalFront.Server
             if (rejection != SessionRejection.None)
             {
                 return SessionCommandResult.Rejected(rejection);
+            }
+
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
             }
 
             return SessionCommandResult.FromMatch(_server.TryEnqueueStop(header, entities));
@@ -827,6 +860,17 @@ namespace GlobalFront.Server
                 return SessionCommandResult.Rejected(rejection);
             }
 
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
+            }
+
             return SessionCommandResult.FromMatch(
                 _server.TryOrderBuild(header, builder, blueprint, gridCellX, gridCellZ));
         }
@@ -847,6 +891,17 @@ namespace GlobalFront.Server
                 return SessionCommandResult.Rejected(rejection);
             }
 
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
+            }
+
             return SessionCommandResult.FromMatch(
                 _server.TryScheduleProduction(header, factory, blueprint));
         }
@@ -863,6 +918,17 @@ namespace GlobalFront.Server
             if (rejection != SessionRejection.None)
             {
                 return SessionCommandResult.Rejected(rejection);
+            }
+
+            // Audit finding 03 (P0): a tactical pause refuses an otherwise-valid
+            // session's command BEFORE it enters MatchServer — no schedule
+            // mutation and no sequence consumed. The local channel collapses
+            // this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
             }
 
             return SessionCommandResult.FromMatch(

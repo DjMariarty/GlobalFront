@@ -246,6 +246,12 @@ namespace GlobalFront.Tests.EditMode
                 Is.EqualTo(ReconnectResult.Reconnected));
             Assert.That(receipt.LastAcceptedSequence, Is.EqualTo(4u));
 
+            // Audit finding 03: the drop auto-paused the host; the pause policy
+            // refuses commands while paused. Resume so this test exercises the
+            // sequence-numbering contract (its actual subject) rather than pause.
+            _host.Resume();
+            Assert.That(_host.IsPaused, Is.False, "the host must be running before commands resume");
+
             // Replayed/old sequences stay rejected by the unchanged MatchServer.
             var replayed = _host.TrySessionMove(
                 local,

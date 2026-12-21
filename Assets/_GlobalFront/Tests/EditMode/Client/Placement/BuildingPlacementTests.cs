@@ -250,6 +250,10 @@ namespace GlobalFront.Tests.EditMode.Client.Placement
             var rejection = channel.TrySubmitBuild(header, builder, BarracksBlueprint, 4, 4);
 
             Assert.That(rejection, Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: acceptance books the build; the frame starts at
+            // the requested tick, not at receipt.
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no frame at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(1),
                 "the loopback channel must land the build on the authoritative server");
         }

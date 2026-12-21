@@ -473,8 +473,15 @@ namespace GlobalFront.Tests.EditMode.Server
                     ProduceHeader(1, server.CurrentTick + 1), barracks, new BlueprintId(100)),
                 Is.EqualTo(MatchCommandRejection.None),
                 "a USA player queues a Ranger from a USA barracks");
+            // Audit finding 03: acceptance books the order; the debit and the
+            // queue append happen at the requested tick, not at receipt.
+            Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(creditsBefore), "no debit at receipt");
+            Assert.That(
+                server.Production.TryGetBuildingState(barracks.Value, out var atReceipt) && atReceipt.QueueCount == 1,
+                Is.True, "only the pre-filled slot sits in the queue at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(creditsBefore - 225),
-                "the accepted order debits the Ranger cost");
+                "the accepted order debits the Ranger cost at the execution tick");
             Assert.That(server.UnitCount, Is.EqualTo(unitsBefore),
                 "the accepted order enqueues, it does not spawn yet");
             Assert.That(

@@ -140,11 +140,20 @@ namespace GlobalFront.Tests.EditMode.Server
             server.Economy.SetCredits(PlayerOne, barracks.Cost - 1);
             var unitsBefore = server.UnitCount;
 
+            // Audit finding 03: funds are decided at the execution tick, so the
+            // order is accepted into the schedule and refuses dynamically at T.
+            var observer = new RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
             Assert.That(
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 0, 0),
-                Is.EqualTo(MatchCommandRejection.InsufficientFunds),
-                "a build the wallet cannot cover is refused at the gate");
+                Is.EqualTo(MatchCommandRejection.None),
+                "a build the wallet cannot cover is accepted; funds are decided at T");
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no site at receipt");
+            server.ExecuteTicks(1);
 
+            Assert.That(observer.TryFind(1, out var result), Is.True);
+            Assert.That(result.Rejection, Is.EqualTo(MatchCommandRejection.InsufficientFunds),
+                "the execution result carries the exact funds refusal");
             Assert.That(
                 server.Economy.GetCredits(PlayerOne), Is.EqualTo(barracks.Cost - 1),
                 "a rejected build leaves the wallet untouched — never negative");
@@ -152,6 +161,7 @@ namespace GlobalFront.Tests.EditMode.Server
                 "a rejected build spawns no frame");
             Assert.That(server.Construction.Count, Is.EqualTo(0),
                 "a rejected build starts no construction site");
+            server.SetExecutionObserver(null);
         }
 
         [Test]
@@ -166,9 +176,13 @@ namespace GlobalFront.Tests.EditMode.Server
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 0, 0),
                 Is.EqualTo(MatchCommandRejection.None));
 
+            // Audit finding 03: the debit happens at the execution tick.
+            Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(startingCredits),
+                "no debit at receipt");
+            server.ExecuteTicks(1);
             Assert.That(
                 server.Economy.GetCredits(PlayerOne), Is.EqualTo(startingCredits - barracks.Cost),
-                "an accepted build debits exactly the catalog cost");
+                "an accepted build debits exactly the catalog cost at the execution tick");
 
             var frame = FindUnitByBlueprint(server, 113);
             Assert.That(
@@ -185,26 +199,38 @@ namespace GlobalFront.Tests.EditMode.Server
         {
             var server = CreateServer();
             var builder = SpawnBuilder(server, 900, 0, -10_000);
+            var barracks = Def(113);
+            var startingCredits = server.Economy.GetCredits(PlayerOne);
+            var unitsBefore = server.UnitCount;
 
+            // Audit finding 03: builder occupancy is decided at the execution
+            // tick. Both orders are accepted; at T the first assigns the builder
+            // and the second refuses (the builder is busy by then).
+            var observer = new RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
             Assert.That(
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 0, 0),
                 Is.EqualTo(MatchCommandRejection.None));
-
-            var creditsAfterFirst = server.Economy.GetCredits(PlayerOne);
-            var unitsAfterFirst = server.UnitCount;
-
             Assert.That(
                 server.TryOrderBuild(BuildHeader(2), builder, new BlueprintId(113), 20, 0),
-                Is.EqualTo(MatchCommandRejection.BuilderRequired),
-                "a builder already holding an assignment cannot start a second site");
+                Is.EqualTo(MatchCommandRejection.None),
+                "the second build is accepted; builder occupancy is decided at T");
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no site at receipt");
+            server.ExecuteTicks(1);
 
+            Assert.That(observer.TryFind(1, out var first), Is.True);
+            Assert.That(first.Rejection, Is.EqualTo(MatchCommandRejection.None));
+            Assert.That(observer.TryFind(2, out var second), Is.True);
+            Assert.That(second.Rejection, Is.EqualTo(MatchCommandRejection.BuilderRequired),
+                "a builder already holding an assignment cannot start a second site");
             Assert.That(
-                server.Economy.GetCredits(PlayerOne), Is.EqualTo(creditsAfterFirst),
-                "the refused second build debits nothing");
-            Assert.That(server.UnitCount, Is.EqualTo(unitsAfterFirst),
+                server.Economy.GetCredits(PlayerOne), Is.EqualTo(startingCredits - barracks.Cost),
+                "the refused second build debits nothing — only the first debits");
+            Assert.That(server.UnitCount, Is.EqualTo(unitsBefore + 1),
                 "the refused second build spawns no frame");
             Assert.That(server.Construction.Count, Is.EqualTo(1),
                 "the refused second build starts no site — the first one stands alone");
+            server.SetExecutionObserver(null);
         }
 
         [Test]
@@ -233,20 +259,33 @@ namespace GlobalFront.Tests.EditMode.Server
 
             var creditsBefore = server.Economy.GetCredits(PlayerOne);
             var unitsBefore = server.UnitCount;
+            var counterBefore = ReadEntityCounter(server);
 
             // Cell (350, 0) is clear of the saturated grid and inside the map
-            // bounds — the only refusal left is the registry capacity.
+            // bounds — the only refusal left is the registry capacity, decided
+            // at the execution tick (audit finding 03).
+            var observer = new RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
             Assert.That(
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 350, 0),
-                Is.EqualTo(MatchCommandRejection.ConstructionRejected));
+                Is.EqualTo(MatchCommandRejection.None),
+                "registry capacity is decided at T, so the order is accepted");
+            Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(creditsBefore), "no debit at receipt");
+            server.ExecuteTicks(1);
 
+            Assert.That(observer.TryFind(1, out var result), Is.True);
+            Assert.That(result.Rejection, Is.EqualTo(MatchCommandRejection.ConstructionRejected),
+                "the execution result carries the registry-capacity refusal");
             Assert.That(
                 server.Economy.GetCredits(PlayerOne), Is.EqualTo(creditsBefore),
                 "a refused start refunds the debit — the wallet nets zero");
             Assert.That(server.UnitCount, Is.EqualTo(unitsBefore),
                 "a refused start leaves no frame behind");
+            Assert.That(ReadEntityCounter(server), Is.EqualTo(counterBefore),
+                "a refused start rewinds the entity counter");
             Assert.That(server.Construction.Count, Is.EqualTo(
                 ConstructionRegistry.MaxActiveConstructions));
+            server.SetExecutionObserver(null);
         }
 
         // ------------------------------------------------------------------
@@ -459,11 +498,24 @@ namespace GlobalFront.Tests.EditMode.Server
             }
 
             var fifthBuilder = SpawnBuilder(server, builderIds[4], 0, -10_000);
+            // Audit finding 03: the class ceiling is decided at the execution
+            // tick, so the fifth order is accepted and refuses dynamically at T
+            // (the four earlier orders filled the ceiling first).
+            var observer = new RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
             Assert.That(
                 server.TryOrderBuild(
                     BuildHeader(99), fifthBuilder, new BlueprintId(secondary[4]), 40, 0),
-                Is.EqualTo(MatchCommandRejection.ConstructionRejected),
-                "the fifth secondary building of the TOTAL class is refused");
+                Is.EqualTo(MatchCommandRejection.None),
+                "the fifth order is accepted; the ceiling is decided at T");
+            server.ExecuteTicks(1);
+
+            Assert.That(observer.TryFind(99, out var fifth), Is.True);
+            Assert.That(fifth.Rejection, Is.EqualTo(MatchCommandRejection.ConstructionRejected),
+                "the fifth secondary building of the TOTAL class is refused at T");
+            Assert.That(server.Construction.Count, Is.EqualTo(4),
+                "only the four accepted orders started sites");
+            server.SetExecutionObserver(null);
         }
 
         // ------------------------------------------------------------------
@@ -585,6 +637,9 @@ namespace GlobalFront.Tests.EditMode.Server
                     "valid footprint) must build through the wire");
             }
 
+            // Audit finding 03: the sites start at the execution tick.
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no site at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(structures.Length),
                 "every non-Building-category structure started its site");
         }
@@ -646,12 +701,26 @@ namespace GlobalFront.Tests.EditMode.Server
 
             Assert.That(hackersQueued, Is.EqualTo(8));
 
+            // Audit finding 03: the hacker ceiling is decided at the execution
+            // tick, so the ninth order is accepted and refuses dynamically at T
+            // (the eight earlier orders filled the queue first).
+            var observer = new RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
             Assert.That(
                 server.TryScheduleProduction(
                     ProduceHeader(99, server.CurrentTick + 1),
                     new EntityId(800), new BlueprintId(219)),
-                Is.EqualTo(MatchCommandRejection.HackerCapacityReached),
+                Is.EqualTo(MatchCommandRejection.None),
+                "the ninth order is accepted; the ceiling is decided at T");
+            server.ExecuteTicks(1);
+
+            Assert.That(observer.TryFind(99, out var ninth), Is.True);
+            Assert.That(ninth.Rejection, Is.EqualTo(MatchCommandRejection.HackerCapacityReached),
                 "hackers waiting in the queue count against the roster ceiling");
+            Assert.That(
+                server.Production.TryGetBuildingState(800, out var state) && state.QueueCount == 8,
+                Is.True, "only the eight accepted orders sit in the queue");
+            server.SetExecutionObserver(null);
         }
     }
 }

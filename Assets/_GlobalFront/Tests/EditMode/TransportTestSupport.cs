@@ -76,6 +76,10 @@ namespace GlobalFront.Tests.EditMode
                 rig.Pipe, serverAddress, rig.Clock);
             rig.ServerTransport = new ServerTransportHost(
                 rig.ServerCarrier, rig.Host.Sessions, rig.Host.Server);
+            // Audit finding 03 (P0): wire the real host pause state into the
+            // transport so the harness exercises the same pause policy as the
+            // dedicated runner (no constant-false test path).
+            rig.ServerTransport.MatchPausedProvider = () => rig.Host.IsPaused;
 
             rig.Match = rig.Host.CreateSessionMatch(capacity);
             if (autoJoin)

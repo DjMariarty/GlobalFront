@@ -106,10 +106,13 @@ namespace GlobalFront.Tests.EditMode.Server
             Assert.That(
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 0, 0),
                 Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: the build executes at the requested tick.
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no frame at receipt");
+            server.ExecuteTicks(1);
             Assert.That(
                 server.Economy.GetCredits(PlayerOne),
                 Is.EqualTo(startingCredits - barracks.Cost),
-                "scenario sanity: the accepted build debits its catalog cost");
+                "scenario sanity: the accepted build debits its catalog cost at T");
 
             Assert.That(server.Construction.Count, Is.EqualTo(1));
 
@@ -119,6 +122,9 @@ namespace GlobalFront.Tests.EditMode.Server
                 Is.EqualTo(MatchCommandRejection.None),
                 "slot -1 routes the wire cancel to the construction frame");
 
+            // Audit finding 03: the cancel executes at the requested tick.
+            Assert.That(server.Construction.Count, Is.EqualTo(1), "the site still stands at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(0),
                 "the cancelled site leaves the construction registry");
             Assert.That(
@@ -149,6 +155,8 @@ namespace GlobalFront.Tests.EditMode.Server
                     ProduceHeader(1, server.CurrentTick + 1),
                     new EntityId(800), new BlueprintId(401)),
                 Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: the produce enqueues and debits at the requested tick.
+            server.ExecuteTicks(1);
             Assert.That(
                 server.Production.TryGetBuildingState(800, out var queue) &&
                     queue.QueueCount == 1,
@@ -162,6 +170,8 @@ namespace GlobalFront.Tests.EditMode.Server
                 Is.EqualTo(MatchCommandRejection.None),
                 "slot 0 routes the wire cancel to the production queue");
 
+            // Audit finding 03: the cancel empties the slot and refunds at the requested tick.
+            server.ExecuteTicks(1);
             Assert.That(
                 server.Production.TryGetBuildingState(800, out var emptied) &&
                     emptied.QueueCount == 0,
@@ -205,26 +215,41 @@ namespace GlobalFront.Tests.EditMode.Server
             var server = CreateServer();
             var builder = SpawnBuilder(server, 900);
 
-            // Build a frame and cancel it once outside the meter: the first
-            // call JITs the gate, the measured call must be allocation-free.
+            // Audit finding 03: the cancel gate now schedules a deferred command
+            // instead of mutating on receipt. Warm the accept+execute path (and
+            // the pooled command record + bucket list) with a REAL accepted cancel
+            // outside the meter, then measure a second real accepted cancel.
             Assert.That(
                 server.TryOrderBuild(BuildHeader(1), builder, new BlueprintId(113), 0, 0),
                 Is.EqualTo(MatchCommandRejection.None));
+            server.ExecuteTicks(1); // frame A materializes at its requested tick
+            var frameA = FindFrame(server, 113);
 
-            // Warmup.
-            server.TryOrderCancel(CancelHeader(2), new EntityId(0), -1);
+            // Warmup: a real accepted cancel that schedules and executes, JITing
+            // the gate and returning a command + bucket to the pools.
+            Assert.That(
+                server.TryOrderCancel(CancelHeader(2), frameA.Entity, -1),
+                Is.EqualTo(MatchCommandRejection.None));
+            server.ExecuteTicks(1); // the cancel executes; frame A leaves the registry
 
-            var frame = FindFrame(server, 113);
+            // A fresh frame on the freed cell for the measured cancel. Read its
+            // id from the construction registry (only living frames sit there).
+            Assert.That(
+                server.TryOrderBuild(BuildHeader(3), builder, new BlueprintId(113), 0, 0),
+                Is.EqualTo(MatchCommandRejection.None));
+            server.ExecuteTicks(1);
+            var frameB = new EntityId(server.Construction.GetAt(0).BuildingEntityId);
+
             // The gate returns MatchCommandRejection: without the explicit
             // TestDelegate the value-returning lambda binds to the generic
             // Assert.That<T> overload and NUnit throws at runtime (the
             // BlueprintCatalog suite hit the same trap).
             TestDelegate measured = () =>
-                server.TryOrderCancel(CancelHeader(3), frame.Entity, -1);
+                server.TryOrderCancel(CancelHeader(4), frameB, -1);
             Assert.That(
                 measured,
                 GcAssert.Not.AllocatingGCMemory(),
-                "the cancel gate executes without allocations");
+                "the cancel gate schedules a real accepted cancel without allocations");
         }
 
         private static ServerUnitSnapshot FindFrame(MatchServer server, ushort blueprintId)

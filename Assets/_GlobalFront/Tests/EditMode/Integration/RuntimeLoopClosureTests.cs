@@ -76,6 +76,12 @@ namespace GlobalFront.Tests.EditMode.Integration
             Assert.That(client0.Endpoint.Token, Is.EqualTo(reboundToken),
                 "the endpoint must mirror the token the server rebound to");
 
+            // Audit finding 03: the drop auto-paused the host; the pause policy
+            // refuses commands while paused. Resume so this test exercises the
+            // rebound-token contract (its actual subject) rather than pause.
+            world.Rig.Host.Resume();
+            Assert.That(world.Rig.Host.IsPaused, Is.False, "the host must be running before commands resume");
+
             var submission = client0.Commands.TrySubmitMove(
                 new CommandHeader(
                     new PlayerId(1), 1u, world.Rig.Host.CurrentTick + 1, GameCommandType.Move),

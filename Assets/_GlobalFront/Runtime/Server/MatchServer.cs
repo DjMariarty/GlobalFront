@@ -215,6 +215,55 @@ namespace GlobalFront.Server
     }
 
     /// <summary>
+    /// Audit finding 03 (P0), subpackage 1B: the outcome of executing one
+    /// deferred command at its scheduled tick. Acceptance (a <c>None</c>
+    /// CommandAck) only books the command into the schedule; this result
+    /// reports whether the world actually changed at T. Internal observation
+    /// only — it never travels the wire. There is no late-rejection protocol:
+    /// a client that receives an accepting ack cannot learn a subsequent
+    /// dynamic refusal from the server (see the subpackage report for this
+    /// client-visible limitation).
+    /// </summary>
+    public readonly struct CommandExecutionResult
+    {
+        public CommandExecutionResult(
+            ulong tick,
+            PlayerId player,
+            uint sequence,
+            GameCommandType type,
+            MatchCommandRejection rejection)
+        {
+            Tick = tick;
+            Player = player;
+            Sequence = sequence;
+            Type = type;
+            Rejection = rejection;
+        }
+
+        public ulong Tick { get; }
+
+        public PlayerId Player { get; }
+
+        public uint Sequence { get; }
+
+        public GameCommandType Type { get; }
+
+        public MatchCommandRejection Rejection { get; }
+    }
+
+    /// <summary>
+    /// Allocation-free observer of deferred-command execution (audit finding
+    /// 03). Installed by tests/diagnostics through
+    /// <see cref="MatchServer.SetExecutionObserver"/>; the server calls it once
+    /// per executed command, passing the result struct by reference (no boxing,
+    /// no accumulation). Observation never affects the simulation.
+    /// </summary>
+    public interface ICommandExecutionObserver
+    {
+        void OnCommandExecuted(in CommandExecutionResult result);
+    }
+
+    /// <summary>
     /// Headless authoritative match simulation. Owns every unit, validates and
     /// schedules client commands per tick, and resolves movement plus combat
     /// deterministically. Real-time pacing is applied by the hosting layer via
@@ -236,6 +285,44 @@ namespace GlobalFront.Server
 
         private readonly Dictionary<ulong, List<ScheduledCommand>> _scheduledCommands =
             new Dictionary<ulong, List<ScheduledCommand>>();
+
+        /// <summary>
+        /// Audit finding 03 (P0), subpackage 1B: pooled command records and
+        /// per-tick bucket lists. Accepting a deferred command rents a record
+        /// (and a bucket list for a new tick); executing the tick returns both
+        /// cleared to the pools. After warmup the accept/execute path allocates
+        /// nothing — this is what keeps the Cancel gate allocation-free once it
+        /// schedules instead of mutating on receipt. A rented record is never
+        /// referenced after its tick executes, so reuse cannot corrupt pending
+        /// data.
+        /// </summary>
+        // Codex 1B review (P1): fixed-capacity array pools, NOT Stack<T>. A
+        // Stack.Push grows its backing array when a tick releases more records
+        // than the warmed capacity (257 stops → 4120 bytes), allocating on the
+        // tick path. These arrays never grow: Release stores into a free slot,
+        // and when the pool is full the surplus record is simply dropped (it
+        // becomes garbage — no allocation, and the command already executed, so
+        // no accepted command is lost). Rent allocates only when the pool is
+        // empty, which is the receipt path, never the tick.
+        private readonly ScheduledCommand[] _commandPool = new ScheduledCommand[CommandPoolCapacity];
+        private int _commandPoolCount;
+        private readonly List<ScheduledCommand>[] _tickListPool = new List<ScheduledCommand>[TickListPoolCapacity];
+        private int _tickListPoolCount;
+
+        /// <summary>
+        /// Reuse budget for the pools. Overflow is dropped, not re-allocated, so
+        /// the exact value tunes reuse only — it can never cause a tick-path
+        /// allocation (audit finding 03 / Codex 1B zero-GC).
+        /// </summary>
+        private const int CommandPoolCapacity = 256;
+        private const int TickListPoolCapacity = (int)AcceptedFutureTicks + 1;
+
+        /// <summary>
+        /// Internal observer of deferred-command execution (audit finding 03);
+        /// null disables observation. Called once per executed command with a
+        /// struct by reference — no boxing, no history, no simulation effect.
+        /// </summary>
+        private ICommandExecutionObserver _executionObserver;
 
         private readonly Dictionary<PlayerId, uint> _lastSequenceByPlayer =
             new Dictionary<PlayerId, uint>();
@@ -453,6 +540,14 @@ namespace GlobalFront.Server
         public void SetVisibilityFilter(IReplicationFilter filter) => _visibilityFilter = filter;
 
         /// <summary>
+        /// Installs (or clears with null) the internal deferred-command
+        /// execution observer (audit finding 03). Observation only — it never
+        /// changes simulation state or the wire protocol.
+        /// </summary>
+        public void SetExecutionObserver(ICommandExecutionObserver observer) =>
+            _executionObserver = observer;
+
+        /// <summary>
         /// Audit 8dabda4 finding 05 (P1): installs the PlayerId-keyed faction
         /// map. The dedicated lobby owns a SLOT-indexed table, but every
         /// simulation gate keys by <see cref="PlayerId.Value"/> — after a
@@ -604,6 +699,26 @@ namespace GlobalFront.Server
             public AttackCommand Attack;
 
             public EntityId[] StopEntities;
+
+            // Audit finding 03 (P0), subpackage 1B: Build / Produce / SetRally /
+            // Cancel join the deferred schedule. Each carries stable VALUE data
+            // (ids, blueprint, cell, point, slot) — never a reference to mutable
+            // roster/registry state or a network buffer — so the executing tick
+            // re-resolves everything against the live world at T. The command
+            // type discriminator is Header.Type (one payload set per command).
+            public EntityId BuildBuilder;
+            public BlueprintId BuildBlueprint;
+            public int BuildCellX;
+            public int BuildCellZ;
+
+            public EntityId ProduceFactory;
+            public BlueprintId ProduceBlueprint;
+
+            public EntityId RallyFactory;
+            public WorldPointMm RallyPoint;
+
+            public EntityId CancelTarget;
+            public int CancelSlotIndex;
         }
 
         /// <summary>Number of fully simulated ticks.</summary>
@@ -1005,14 +1120,11 @@ namespace GlobalFront.Server
                 }
             }
 
-            Schedule(
-                new ScheduledCommand
-                {
-                    Header = header,
-                    Move = command,
-                    MoveSlots = slots
-                },
-                header.RequestedTick);
+            var scheduled = RentCommand();
+            scheduled.Header = header;
+            scheduled.Move = command;
+            scheduled.MoveSlots = slots;
+            Schedule(scheduled, header.RequestedTick);
             CommitSequence(header.Player, header.Sequence);
             return MatchCommandRejection.None;
         }
@@ -1076,7 +1188,10 @@ namespace GlobalFront.Server
                 return MatchCommandRejection.FriendlyTarget;
             }
 
-            Schedule(new ScheduledCommand { Header = header, Attack = command }, header.RequestedTick);
+            var scheduled = RentCommand();
+            scheduled.Header = header;
+            scheduled.Attack = command;
+            Schedule(scheduled, header.RequestedTick);
             CommitSequence(header.Player, header.Sequence);
             return MatchCommandRejection.None;
         }
@@ -1113,9 +1228,10 @@ namespace GlobalFront.Server
                 }
             }
 
-            Schedule(
-                new ScheduledCommand { Header = header, StopEntities = canonical },
-                header.RequestedTick);
+            var scheduled = RentCommand();
+            scheduled.Header = header;
+            scheduled.StopEntities = canonical;
+            Schedule(scheduled, header.RequestedTick);
             CommitSequence(header.Player, header.Sequence);
             return MatchCommandRejection.None;
         }
@@ -1153,7 +1269,7 @@ namespace GlobalFront.Server
                 // sitting in the dictionary for the rest of the match.
                 if (Outcome.IsTerminal)
                 {
-                    _scheduledCommands.Clear();
+                    ReleaseAllScheduledCommands();
                 }
 
                 return;
@@ -1807,22 +1923,62 @@ namespace GlobalFront.Server
                 return headerRejection;
             }
 
-            if (!_blueprintCatalog.TryGet(blueprint, out var definition))
+            // Audit finding 03 (P0), subpackage 1B: receipt validates only the
+            // STATIC identity (catalog row, footprint, builder ownership/kind,
+            // neutral/faction rules) and the static geometry (cell range, map
+            // bounds). Every DYNAMIC condition — credits, cell occupancy left
+            // by earlier commands in T, builder busy, roster/registry caps,
+            // the secondary-income ceiling — is decided at execution against
+            // the live world (ExecuteBuild). Receipt mutates nothing but the
+            // schedule and the sequence bookkeeping.
+            var identity = ValidateBuildIdentity(header, builder, blueprint, out var definition);
+            if (identity != MatchCommandRejection.None)
+            {
+                return identity;
+            }
+
+            var geometry = ValidateBuildGeometry(
+                definition, gridCellX, gridCellZ, checkOverlap: false, out _, out _);
+            if (geometry != MatchCommandRejection.None)
+            {
+                return geometry;
+            }
+
+            var command = RentCommand();
+            command.Header = header;
+            command.BuildBuilder = builder;
+            command.BuildBlueprint = blueprint;
+            command.BuildCellX = gridCellX;
+            command.BuildCellZ = gridCellZ;
+            Schedule(command, header.RequestedTick);
+            CommitSequence(header.Player, header.Sequence);
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Static identity gate shared by Build receipt and execution (audit
+        /// finding 03): catalog row, positive footprint, builder validity /
+        /// ownership / liveness / builder-kind, neutral-row and faction rules.
+        /// These do not depend on tick state, but execution re-runs them so a
+        /// builder that died or changed owner between receipt and T is refused.
+        /// </summary>
+        private MatchCommandRejection ValidateBuildIdentity(
+            CommandHeader header,
+            EntityId builder,
+            BlueprintId blueprint,
+            out BlueprintDefinition definition)
+        {
+            // N-07 remediation (supersedes the N-01 category gate): only rows
+            // with a real footprint are raisable through the Build gate.
+            // Structures span FOUR catalog categories (Building, Supply,
+            // Defense, Superweapon), so the category is not the discriminator;
+            // the zero-footprint mobile rows are. A mobile blueprint below this
+            // gate would throw inside the BuildingFootprint constructor.
+            if (!_blueprintCatalog.TryGet(blueprint, out definition))
             {
                 return MatchCommandRejection.UnknownBlueprint;
             }
 
-            // N-07 remediation (supersedes the N-01 category gate): only rows
-            // with a real footprint are raisable through the Build gate.
-            // Structures span FOUR catalog categories (Building, Supply,
-            // Defense, Superweapon — e.g. the 112 supply centre, the 116
-            // Patriot, the 118 particle cannon), so the category is not the
-            // discriminator; the zero-footprint mobile rows are. A mobile
-            // blueprint below this gate would throw inside the
-            // BuildingFootprint constructor, which the transport pump
-            // swallows as DroppedMalformed — the client would never receive
-            // a CommandAck answer. Refused here, at the gate, with a
-            // wire-visible rejection.
             if (definition.FootprintWidthCells <= 0 ||
                 definition.FootprintHeightCells <= 0)
             {
@@ -1853,9 +2009,7 @@ namespace GlobalFront.Server
             }
 
             // Audit 8dabda4 finding 05 (P1): neutral map objects (the 1/2/10/11
-            // world rows) are scenery, not player construction — a Build order
-            // for a FactionId.None row is a malformed payload regardless of
-            // the host's faction table.
+            // world rows) are scenery, not player construction.
             if (definition.Faction == FactionId.None)
             {
                 return MatchCommandRejection.InvalidPayload;
@@ -1864,9 +2018,7 @@ namespace GlobalFront.Server
             // M2 remediation (P1-08), re-keyed by audit finding 05: a blueprint
             // authored for another faction is refused. Fail-closed on coverage:
             // a player the faction table does not cover cannot prove its
-            // faction, so the order is refused instead of silently skipping the
-            // gate (the old bounds check let the last lobby player bypass it
-            // entirely). Hosts without a faction table keep the pre-remediation
+            // faction. Hosts without a faction table keep the pre-remediation
             // behaviour — there is no faction data to compare.
             if (_playerFactions != null &&
                 (header.Player.Value >= _playerFactions.Length ||
@@ -1875,20 +2027,31 @@ namespace GlobalFront.Server
                 return MatchCommandRejection.FactionMismatch;
             }
 
-            // M2 remediation (P1-09): the four-building ceiling covers the
-            // whole secondary-income class, not one kind at a time.
-            if (FactionRosterCompletenessValidator.IsSecondaryIncomeKind(
-                    definition.LegacyKind) &&
-                CountSecondaryIncomeBuildings(header.Player) >=
-                SimulationConstants.MaxSecondaryBuildingsPerPlayer)
-            {
-                return MatchCommandRejection.ConstructionRejected;
-            }
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Build geometry gate (audit finding 03). The cell range and map
+        /// bounds are static (checked at receipt and again at execution); the
+        /// strict AABB overlap is DYNAMIC — it is checked only at execution
+        /// (<paramref name="checkOverlap"/>), against the placements left by
+        /// every earlier command in the same tick, so a Cancel that frees a
+        /// cell before this Build runs is honoured.
+        /// </summary>
+        private MatchCommandRejection ValidateBuildGeometry(
+            BlueprintDefinition definition,
+            int gridCellX,
+            int gridCellZ,
+            bool checkOverlap,
+            out WorldPointMm center,
+            out BuildingFootprint footprint)
+        {
+            center = default;
+            footprint = default;
 
             // M2 remediation (P1-10): range-check the cell before the mm
             // multiplication. An unchecked cell could wrap the 32-bit product
-            // back inside the map bounds and anchor a building at a bogus
-            // position. No Math.Abs — int.MinValue would overflow the Abs.
+            // back inside the map bounds. No Math.Abs — int.MinValue overflows.
             if (gridCellX > MaxGridCellCoordinate ||
                 gridCellX < -MaxGridCellCoordinate ||
                 gridCellZ > MaxGridCellCoordinate ||
@@ -1898,33 +2061,81 @@ namespace GlobalFront.Server
             }
 
             var stepMm = SnapGrid.DefaultSnapStepMm;
-            var center = new WorldPointMm(
+            center = new WorldPointMm(
                 gridCellX * stepMm + stepMm / 2,
                 gridCellZ * stepMm + stepMm / 2);
-            var footprint = new BuildingFootprint(
+            footprint = new BuildingFootprint(
                 definition.FootprintWidthCells * stepMm,
                 definition.FootprintHeightCells * stepMm);
 
-            // Pure placement pre-validation keeps geometry rejections off the
-            // mutation path — the credit debit below is the first state change
-            // of an accepted order.
-            if (_buildingPlacement.ValidatePlacement(center, footprint) !=
-                PlacementRejection.None)
+            if (checkOverlap)
+            {
+                if (_buildingPlacement.ValidatePlacement(center, footprint) !=
+                    PlacementRejection.None)
+                {
+                    return MatchCommandRejection.ConstructionRejected;
+                }
+            }
+            else if (!_buildingPlacement.IsInsideMapBounds(center, footprint))
             {
                 return MatchCommandRejection.ConstructionRejected;
             }
 
-            // TryStartBuilding refuses a zero entity id, so the gate allocates
-            // one from the same high-water source as every other spawn. The
-            // capacity pre-check keeps a rejected build from consuming it.
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Executes a deferred Build at its scheduled tick (audit finding 03).
+        /// Re-runs the static identity/geometry gates, then decides every
+        /// dynamic condition against the state left by all earlier commands in
+        /// this tick, in the original gate order. Atomic: a dynamic refusal
+        /// leaves the world exactly as it was before this command (the credit
+        /// debit is the first mutation; a refused start refunds and rewinds the
+        /// id; the builder-assignment pre-checks exhaust every failure mode so
+        /// the defensive rollback below can never strand a dead frame).
+        /// </summary>
+        private MatchCommandRejection ExecuteBuild(ScheduledCommand command)
+        {
+            var header = command.Header;
+            var builder = command.BuildBuilder;
+            var blueprint = command.BuildBlueprint;
+
+            var identity = ValidateBuildIdentity(header, builder, blueprint, out var definition);
+            if (identity != MatchCommandRejection.None)
+            {
+                return identity;
+            }
+
+            // M2 remediation (P1-09): the four-building ceiling covers the
+            // whole secondary-income class, not one kind at a time. Decided at
+            // T so frames started by earlier commands in this tick count.
+            if (FactionRosterCompletenessValidator.IsSecondaryIncomeKind(
+                    definition.LegacyKind) &&
+                CountSecondaryIncomeBuildings(header.Player) >=
+                SimulationConstants.MaxSecondaryBuildingsPerPlayer)
+            {
+                return MatchCommandRejection.ConstructionRejected;
+            }
+
+            var geometry = ValidateBuildGeometry(
+                definition, command.BuildCellX, command.BuildCellZ,
+                checkOverlap: true, out var center, out var footprint);
+            if (geometry != MatchCommandRejection.None)
+            {
+                return geometry;
+            }
+
+            // Roster capacity decided at T (a spawn by an earlier command in
+            // this tick may have filled it).
             if (_units.Count >= SimulationConstants.MaxUnitsPerMatch)
             {
                 return MatchCommandRejection.ConstructionRejected;
             }
 
             // M2 remediation (P1-08): a builder holding an assignment (or a
-            // saturated assignment table) must fail before the site exists, so
-            // the rejection below cannot strand a started frame.
+            // saturated assignment table) fails before the site exists. A Stop
+            // earlier in this tick may have freed the builder — that is the
+            // point of deciding this at T.
             if (_construction.TryGetBuilderActivity(builder.Value, out _))
             {
                 return MatchCommandRejection.BuilderRequired;
@@ -1936,7 +2147,6 @@ namespace GlobalFront.Server
             }
 
             // M2 remediation (P1-04): the credit debit is the first mutation.
-            // Everything above either passed or returned without side effects.
             if (!_economy.TrySpendCredits(header.Player, definition.Cost))
             {
                 return MatchCommandRejection.InsufficientFunds;
@@ -1963,19 +2173,18 @@ namespace GlobalFront.Server
             {
                 // M2 remediation (P1-04) state-safety invariant: a refused
                 // start refunds the wallet and rewinds the entity counter.
-                // Safe because TryStartBuilding rolls back everything it
-                // touched and, having failed, spawned no frame — no unit holds
-                // the id, so it can be handed out again.
+                // TryStartBuilding rolls back everything it touched and, having
+                // failed, spawned no frame — no unit holds the id.
                 _nextEntityValue = buildingEntityValue;
                 _economy.AddCredits(header.Player, definition.Cost);
                 return MatchCommandRejection.ConstructionRejected;
             }
 
-            // Step 5.6.1 (the wired-build debt from Step 5.5.3): the validated
-            // builder is assigned to the fresh site immediately — a DozerWorker
-            // site with zero assigned builders freezes forever, and the wire
-            // path has no separate assign command yet. GLA fields Worker
-            // builders (cap 3 per site), everyone else Dozers (cap 1).
+            // Step 5.6.1: the validated builder is assigned to the fresh site.
+            // GLA fields Worker builders (cap 3 per site), everyone else Dozers
+            // (cap 1). The pre-checks above exhaust every assignment failure
+            // mode for a fresh site (builder alive/owned/not-assigned, table not
+            // full, site just started with zero builders), so this cannot fail.
             var assignment = TryAssignBuilder(
                 header.Player,
                 builder.Value,
@@ -1984,19 +2193,37 @@ namespace GlobalFront.Server
 
             if (assignment != BuilderAssignmentRejection.None)
             {
-                // M2 remediation (P1-08): unreachable by construction — the
-                // pre-checks above exhaust every assignment failure mode for a
-                // fresh site. Defensively roll the order back anyway: the
-                // cancel refunds the paid cost through the regular flow. The
-                // entity id stays consumed (the dead frame occupies it like
-                // any corpse — ids are never reused within a match), so the
-                // high-water mark must NOT move backwards here.
+                // Audit finding 03: unreachable by construction. Defensive FULL
+                // rollback (no dead frame, no consumed id) instead of the base's
+                // cancel-leaves-corpse path: refund through the regular cancel,
+                // then remove the freshly spawned frame and rewind the counter.
                 TryCancelBuilding(header.Player, buildingEntityValue, out _);
+                RemoveSpawnedFrame(buildingEntityValue);
+                _nextEntityValue = buildingEntityValue;
                 return MatchCommandRejection.BuilderRequired;
             }
 
-            CommitSequence(header.Player, header.Sequence);
             return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Removes a just-spawned frame from the rosters (audit finding 03
+        /// defensive rollback only). The frame was the sole consumer of its id
+        /// and nothing else references it, so removal is clean and the id can be
+        /// handed out again. Never called on the normal execution path.
+        /// </summary>
+        private void RemoveSpawnedFrame(ulong buildingEntityValue)
+        {
+            var entity = new EntityId(buildingEntityValue);
+            _units.Remove(entity);
+            for (var index = 0; index < _orderedUnits.Count; index++)
+            {
+                if (_orderedUnits[index].Combat.Entity.Value == buildingEntityValue)
+                {
+                    _orderedUnits.RemoveAt(index);
+                    break;
+                }
+            }
         }
 
         /// <summary>
@@ -2039,9 +2266,46 @@ namespace GlobalFront.Server
                 return headerRejection;
             }
 
+            // The sequence commits on every outcome after a valid header (the
+            // base policy): a refused produce is a legitimate answer, and a
+            // client retry of the same number must not die as a replay.
             CommitSequence(header.Player, header.Sequence);
 
-            if (!_blueprintCatalog.TryGet(blueprint, out var definition))
+            // Audit finding 03 (P0): receipt validates the static identity
+            // (catalog row, category, build-time range, producer ownership /
+            // liveness / completion / registration, faction fail-closed and the
+            // 1A production matrix). The dynamic conditions — hacker ceiling,
+            // credits and the free queue slot — are decided at execution
+            // (ExecuteProduce) against the state left by earlier commands in T.
+            var identity = ValidateProduceIdentity(header, factory, blueprint, out var definition);
+            if (identity != MatchCommandRejection.None)
+            {
+                return identity;
+            }
+
+            var command = RentCommand();
+            command.Header = header;
+            command.ProduceFactory = factory;
+            command.ProduceBlueprint = blueprint;
+            Schedule(command, header.RequestedTick);
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Static identity gate shared by Produce receipt and execution (audit
+        /// finding 03, preserving audit finding 01's default-deny matrix). The
+        /// producer must be the player's own living, completed, registered
+        /// production building and the product must pass the same matrix the
+        /// production menu shows. Execution re-runs it so a producer destroyed
+        /// between receipt and T is refused (no debit, no spawn).
+        /// </summary>
+        private MatchCommandRejection ValidateProduceIdentity(
+            CommandHeader header,
+            EntityId factory,
+            BlueprintId blueprint,
+            out BlueprintDefinition definition)
+        {
+            if (!_blueprintCatalog.TryGet(blueprint, out definition))
             {
                 return MatchCommandRejection.UnknownBlueprint;
             }
@@ -2059,16 +2323,7 @@ namespace GlobalFront.Server
                 return MatchCommandRejection.InvalidPayload;
             }
 
-            // Audit 8dabda4 finding 01 (P0): the producer must be the player's
-            // own living, completed, registered production building, and the
-            // product must pass the SAME default-deny matrix the production
-            // menu shows (ProductionRules.CanProduceBlueprint). Both checks run
-            // BEFORE the credit debit below, so a rejected order nets zero
-            // against the wallet, the queue and _units. Before this gate the
-            // server accepted any non-Building blueprint from any registered
-            // building — a USA barracks queued Chinese infantry, tanks,
-            // defenses and superweapons — while the role/faction filter lived
-            // only in the client.
+            // Audit 8dabda4 finding 01 (P0): fail-closed producer chain.
             if (!_units.TryGetValue(factory, out var producer))
             {
                 return MatchCommandRejection.UnknownEntity;
@@ -2104,15 +2359,9 @@ namespace GlobalFront.Server
             if (_playerFactions != null)
             {
                 // Fail-closed on coverage AND on a slot that declares no valid
-                // faction, exactly like the build gate: a player the table does
-                // not cover, or whose slot is None / an out-of-range value,
-                // cannot prove a faction and may not produce. Passing such a
-                // slot's None into the matrix would read as "no player
-                // constraint" and wrongly accept the order (the Codex-review
-                // defect: a [None, None] map let player 1 queue from a USA
-                // barracks). The faction-less host (_playerFactions == null)
-                // keeps the legacy unconstrained behaviour; the pure predicate's
-                // None semantics are unchanged.
+                // faction, exactly like the build gate (the Codex-review defect:
+                // a [None, None] map let player 1 queue from a USA barracks).
+                // The faction-less host keeps the legacy unconstrained behaviour.
                 if (header.Player.Value >= _playerFactions.Length ||
                     !FactionId.IsValid(_playerFactions[header.Player.Value]))
                 {
@@ -2140,12 +2389,31 @@ namespace GlobalFront.Server
                     : MatchCommandRejection.InvalidPayload;
             }
 
-            // Step 5.5.3: China's hacker roster is capped at the 4-Internet-
-            // Center ceiling (4 centers x 4 hackers). The per-center
-            // distribution is not tracked yet — the ceiling is per player.
-            // M2 remediation (P1-11): the ceiling counts living hackers plus
-            // hackers already waiting in every factory queue of the player —
-            // queue-stacking orders must not bypass the roster cap.
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Executes a deferred Produce at its scheduled tick (audit finding
+        /// 03). Re-runs the static identity gate, then decides the hacker
+        /// ceiling, credits and the free queue slot against the state left by
+        /// all earlier commands in this tick. Atomic: the debit is refunded on
+        /// a refused enqueue, so a dynamic refusal nets zero against the wallet.
+        /// </summary>
+        private MatchCommandRejection ExecuteProduce(ScheduledCommand command)
+        {
+            var header = command.Header;
+            var factory = command.ProduceFactory;
+            var blueprint = command.ProduceBlueprint;
+
+            var identity = ValidateProduceIdentity(header, factory, blueprint, out var definition);
+            if (identity != MatchCommandRejection.None)
+            {
+                return identity;
+            }
+
+            // Step 5.5.3 / M2 remediation (P1-11): the China hacker ceiling
+            // counts living hackers plus hackers queued in every factory of the
+            // player — decided at T so earlier Produce orders in this tick count.
             if (definition.LegacyKind == UnitKinds.Hacker &&
                 CountPlayerUnitsOfKind(header.Player, UnitKinds.Hacker) +
                 CountQueuedUnitsOfKind(header.Player, UnitKinds.Hacker) >=
@@ -2155,8 +2423,7 @@ namespace GlobalFront.Server
             }
 
             // M2 remediation (P1-04): the production cost is debited up front;
-            // a refused enqueue refunds it immediately — a rejected order must
-            // net zero against the wallet.
+            // a refused enqueue refunds it immediately.
             if (!_economy.TrySpendCredits(header.Player, definition.Cost))
             {
                 return MatchCommandRejection.InsufficientFunds;
@@ -2196,14 +2463,84 @@ namespace GlobalFront.Server
                 return headerRejection;
             }
 
-            var accepted = TrySetRallyPoint(header.Player, factory.Value, rallyPoint, out var rejection);
+            // The sequence commits on every outcome after a valid header (the
+            // base policy): a refused rally is a legitimate answer.
             CommitSequence(header.Player, header.Sequence);
-            if (!accepted)
+
+            // Audit finding 03 (P0): receipt validates the static target
+            // (ownership / liveness / registration) and the rally bounds; the
+            // rally point is actually set at execution (ExecuteSetRally), so a
+            // factory destroyed between receipt and T refuses without mutating.
+            if (!ValidateSetRallyStatic(
+                    header.Player, factory.Value, rallyPoint, out var rejection))
             {
                 return MapSetRallyRejection(rejection);
             }
 
+            var command = RentCommand();
+            command.Header = header;
+            command.RallyFactory = factory;
+            command.RallyPoint = rallyPoint;
+            Schedule(command, header.RequestedTick);
             return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Pure static rally validation for receipt (audit finding 03): the
+        /// same fail-closed chain as <see cref="TrySetRallyPoint"/> (unknown /
+        /// dead / non-factory → BuildingNotFound, foreign → InvalidOwner, bounds
+        /// → OutOfBounds) without the mutation. Execution re-runs the full
+        /// <see cref="TrySetRallyPoint"/> against the live world.
+        /// </summary>
+        private bool ValidateSetRallyStatic(
+            PlayerId player,
+            ulong buildingEntityId,
+            WorldPointMm rallyPoint,
+            out SetRallyRejection rejection)
+        {
+            if (!player.IsValid)
+            {
+                rejection = SetRallyRejection.InvalidOwner;
+                return false;
+            }
+
+            if (!_units.TryGetValue(new EntityId(buildingEntityId), out var building) ||
+                !building.Combat.IsAlive ||
+                !_production.TryGetBuildingState(buildingEntityId, out _))
+            {
+                rejection = SetRallyRejection.BuildingNotFound;
+                return false;
+            }
+
+            if (building.Combat.Owner.Value != player.Value)
+            {
+                rejection = SetRallyRejection.InvalidOwner;
+                return false;
+            }
+
+            if (!SnapGrid.ValidateInBounds(rallyPoint))
+            {
+                rejection = SetRallyRejection.OutOfBounds;
+                return false;
+            }
+
+            rejection = SetRallyRejection.None;
+            return true;
+        }
+
+        /// <summary>
+        /// Executes a deferred SetRally at its scheduled tick (audit finding
+        /// 03): re-runs the authoritative rally gate against the live world.
+        /// </summary>
+        private MatchCommandRejection ExecuteSetRally(ScheduledCommand command)
+        {
+            return TrySetRallyPoint(
+                    command.Header.Player,
+                    command.RallyFactory.Value,
+                    command.RallyPoint,
+                    out var rejection)
+                ? MatchCommandRejection.None
+                : MapSetRallyRejection(rejection);
         }
 
         /// <summary>
@@ -2237,6 +2574,124 @@ namespace GlobalFront.Server
 
             CommitSequence(header.Player, header.Sequence);
 
+            // Audit finding 03 (P0): receipt validates the static target only.
+            // SlotIndex >= 0 checks the producer chain (ownership / liveness /
+            // completion / registration); SlotIndex < 0 checks the target is a
+            // live owned construction frame. The cancellable slot's existence
+            // and the frame's continued presence are decided at execution
+            // (ExecuteCancel) against the state left by earlier commands in T —
+            // a Cancel may free a slot for a later Produce, and a repeated
+            // cancel of an already-emptied slot refuses without a second refund.
+            if (slotIndex >= 0)
+            {
+                if (!ValidateCancelProduceTarget(
+                        header.Player, target.Value, out var productionRejection))
+                {
+                    return MapProductionRejection(productionRejection);
+                }
+            }
+            else
+            {
+                // Construction-frame cancel: fail-closed differentiation —
+                // unknown and foreign targets answer distinctly to the
+                // commanding player only (no oracle). Completion is determined
+                // by the construction registry, not by full health.
+                if (!_units.TryGetValue(target, out var frame))
+                {
+                    return MatchCommandRejection.UnknownEntity;
+                }
+
+                if (frame.Combat.Owner.Value != header.Player.Value)
+                {
+                    return MatchCommandRejection.NotEntityOwner;
+                }
+
+                // Codex 1B review (P1): a destroyed frame is not cancellable —
+                // refuse while the corpse still sits in the registry, before the
+                // collapse cleanup runs. No refund for a destroyed building.
+                if (!frame.Combat.IsAlive)
+                {
+                    return MatchCommandRejection.EntityNotAlive;
+                }
+
+                if (!_construction.TryGet(target.Value, out _))
+                {
+                    return MatchCommandRejection.InvalidPayload;
+                }
+            }
+
+            var command = RentCommand();
+            command.Header = header;
+            command.CancelTarget = target;
+            command.CancelSlotIndex = slotIndex;
+            Schedule(command, header.RequestedTick);
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Pure static producer-chain validation for a production cancel at
+        /// receipt (audit finding 03): the same fail-closed chain as
+        /// <see cref="TryCancelProduce"/> minus the slot cancel/refund. The
+        /// slot's existence is dynamic and decided at execution.
+        /// </summary>
+        private bool ValidateCancelProduceTarget(
+            PlayerId player,
+            ulong buildingEntityId,
+            out ProductionRejection rejection)
+        {
+            if (!player.IsValid)
+            {
+                rejection = ProductionRejection.InvalidOwner;
+                return false;
+            }
+
+            if (!_units.TryGetValue(new EntityId(buildingEntityId), out var building))
+            {
+                rejection = ProductionRejection.BuildingNotFound;
+                return false;
+            }
+
+            if (building.Combat.Owner.Value != player.Value)
+            {
+                rejection = ProductionRejection.InvalidOwner;
+                return false;
+            }
+
+            if (!building.Combat.IsAlive)
+            {
+                rejection = ProductionRejection.BuildingDead;
+                return false;
+            }
+
+            if (_construction.TryGet(buildingEntityId, out _))
+            {
+                rejection = ProductionRejection.BuildingNotCompleted;
+                return false;
+            }
+
+            if (!_production.TryGetBuildingState(buildingEntityId, out _))
+            {
+                rejection = ProductionRejection.BuildingNotFound;
+                return false;
+            }
+
+            rejection = ProductionRejection.None;
+            return true;
+        }
+
+        /// <summary>
+        /// Executes a deferred Cancel at its scheduled tick (audit finding 03).
+        /// SlotIndex &gt;= 0 cancels the production slot against the queue state
+        /// at T (a repeated cancel of an emptied slot refuses with no refund);
+        /// SlotIndex &lt; 0 re-checks the frame is still a live owned construction
+        /// site before cancelling it. Both keep the full (100%) refund semantics.
+        /// </summary>
+        private MatchCommandRejection ExecuteCancel(ScheduledCommand command)
+        {
+            var header = command.Header;
+            var target = command.CancelTarget;
+            var slotIndex = command.CancelSlotIndex;
+
             if (slotIndex >= 0)
             {
                 var produced = TryCancelProduce(
@@ -2250,10 +2705,6 @@ namespace GlobalFront.Server
                     : MapProductionRejection(productionRejection);
             }
 
-            // Construction-frame cancel: fail-closed differentiation before
-            // the bool-shaped helper — unknown and foreign targets answer
-            // distinctly to the commanding player only (no oracle: the
-            // rejection never reaches a rival).
             if (!_units.TryGetValue(target, out var frame))
             {
                 return MatchCommandRejection.UnknownEntity;
@@ -2262,6 +2713,14 @@ namespace GlobalFront.Server
             if (frame.Combat.Owner.Value != header.Player.Value)
             {
                 return MatchCommandRejection.NotEntityOwner;
+            }
+
+            // Codex 1B review (P1): a cancel booked while the frame was alive can
+            // execute after combat destroyed it (ResolveCombat runs last, the
+            // collapse cleanup next tick). Refuse the dead frame — no refund.
+            if (!frame.Combat.IsAlive)
+            {
+                return MatchCommandRejection.EntityNotAlive;
             }
 
             if (!_construction.TryGet(target.Value, out _))
@@ -2494,6 +2953,14 @@ namespace GlobalFront.Server
             refundCost = 0;
             if (!_units.TryGetValue(new EntityId(buildingEntityId), out var frame) ||
                 frame.Combat.Owner.Value != player.Value)
+            {
+                return false;
+            }
+
+            // Codex 1B review (P1): defense in depth — a destroyed frame never
+            // refunds. The collapse cleanup (AdvanceConstruction) removes dead
+            // sites through the registry directly, without this refund path.
+            if (!frame.Combat.IsAlive)
             {
                 return false;
             }
@@ -2920,11 +3387,108 @@ namespace GlobalFront.Server
 
             if (!_scheduledCommands.TryGetValue(executeTick, out var list))
             {
-                list = new List<ScheduledCommand>();
+                list = RentTickList();
                 _scheduledCommands[executeTick] = list;
             }
 
             list.Add(command);
+        }
+
+        /// <summary>
+        /// Rents a cleared command record from the pool (allocating only when
+        /// the pool is empty — i.e. before warmup). Audit finding 03: the
+        /// accept path must stay allocation-free for the Cancel gate.
+        /// </summary>
+        private ScheduledCommand RentCommand()
+        {
+            if (_commandPoolCount > 0)
+            {
+                _commandPoolCount--;
+                var command = _commandPool[_commandPoolCount];
+                _commandPool[_commandPoolCount] = null;
+                return command;
+            }
+
+            return new ScheduledCommand();
+        }
+
+        private List<ScheduledCommand> RentTickList()
+        {
+            if (_tickListPoolCount > 0)
+            {
+                _tickListPoolCount--;
+                var list = _tickListPool[_tickListPoolCount];
+                _tickListPool[_tickListPoolCount] = null;
+                return list;
+            }
+
+            return new List<ScheduledCommand>();
+        }
+
+        /// <summary>
+        /// Returns a cleared bucket list to the fixed pool, dropping it when the
+        /// pool is full (no tick-path allocation; the bucket already executed).
+        /// </summary>
+        private void ReleaseTickList(List<ScheduledCommand> list)
+        {
+            list.Clear();
+            if (_tickListPoolCount < _tickListPool.Length)
+            {
+                _tickListPool[_tickListPoolCount++] = list;
+            }
+        }
+
+        /// <summary>
+        /// Clears every payload reference and returns a executed command to the
+        /// pool. Clearing the references is what makes reuse safe: a pooled
+        /// record never keeps a stale Move/Attack/Stop array or command object
+        /// alive, and the next renter overwrites the value fields it uses.
+        /// </summary>
+        private void ReleaseCommand(ScheduledCommand command)
+        {
+            command.Header = default;
+            command.Move = null;
+            command.MoveSlots = null;
+            command.Attack = null;
+            command.StopEntities = null;
+            command.BuildBuilder = default;
+            command.BuildBlueprint = default;
+            command.BuildCellX = 0;
+            command.BuildCellZ = 0;
+            command.ProduceFactory = default;
+            command.ProduceBlueprint = default;
+            command.RallyFactory = default;
+            command.RallyPoint = default;
+            command.CancelTarget = default;
+            command.CancelSlotIndex = 0;
+            if (_commandPoolCount < _commandPool.Length)
+            {
+                _commandPool[_commandPoolCount++] = command;
+            }
+            // else: pool full — drop the record. It becomes garbage (collected
+            // off the tick path); no allocation here, and the command already
+            // executed, so no accepted command is lost (Codex 1B P1).
+        }
+
+        /// <summary>
+        /// Releases every pending bucket (terminal outcome): the commands and
+        /// their lists return to the pools instead of being dropped, so a
+        /// finished match leaves no pooled buffer stranded for the GC.
+        /// </summary>
+        private void ReleaseAllScheduledCommands()
+        {
+            foreach (var pair in _scheduledCommands)
+            {
+                var list = pair.Value;
+                for (var index = 0; index < list.Count; index++)
+                {
+                    ReleaseCommand(list[index]);
+                }
+
+                ReleaseTickList(list);
+            }
+
+            _scheduledCommands.Clear();
         }
 
         private void ExecuteScheduledCommands(ulong tick)
@@ -2938,29 +3502,75 @@ namespace GlobalFront.Server
 
             for (var index = 0; index < commands.Count; index++)
             {
-                ExecuteCommand(commands[index]);
+                var command = commands[index];
+                ExecuteCommand(command);
+                ReleaseCommand(command);
             }
 
             _scheduledCommands.Remove(tick);
+            ReleaseTickList(commands);
         }
 
         private void ExecuteCommand(ScheduledCommand command)
         {
-            if (command.Move != null)
+            // Audit finding 03 (P0): all seven command types execute here, at
+            // the scheduled tick — never at receipt. Move/Attack/Stop apply
+            // per-entity (skipping invalid units) and report None; the four
+            // deferred gates report their dynamic execution result.
+            MatchCommandRejection rejection;
+            switch (command.Header.Type)
             {
-                ExecuteMove(command);
-                return;
+                case GameCommandType.Move:
+                    ExecuteMove(command);
+                    rejection = MatchCommandRejection.None;
+                    break;
+                case GameCommandType.Attack:
+                    ExecuteAttack(command);
+                    rejection = MatchCommandRejection.None;
+                    break;
+                case GameCommandType.Stop:
+                    ExecuteStop(command);
+                    rejection = MatchCommandRejection.None;
+                    break;
+                case GameCommandType.Build:
+                    rejection = ExecuteBuild(command);
+                    break;
+                case GameCommandType.Produce:
+                    rejection = ExecuteProduce(command);
+                    break;
+                case GameCommandType.SetRally:
+                    rejection = ExecuteSetRally(command);
+                    break;
+                case GameCommandType.Cancel:
+                    rejection = ExecuteCancel(command);
+                    break;
+                default:
+                    rejection = MatchCommandRejection.UnsupportedCommandType;
+                    break;
             }
 
-            if (command.Attack != null)
+            if (_executionObserver != null)
             {
-                ExecuteAttack(command);
-                return;
-            }
-
-            if (command.StopEntities != null)
-            {
-                ExecuteStop(command);
+                var result = new CommandExecutionResult(
+                    CurrentTick,
+                    command.Header.Player,
+                    command.Header.Sequence,
+                    command.Header.Type,
+                    rejection);
+                // Codex 1B review (P2): the diagnostic observer is isolated from
+                // the simulation — a faulty observer must not abort TickOnce or
+                // skip later commands/phases. The catch is scoped to the observer
+                // invocation only, never around game logic. On a fault the
+                // observer is detached so it cannot repeatedly throw (bounded
+                // cost); the healthy path stays zero-GC and fully observable.
+                try
+                {
+                    _executionObserver.OnCommandExecuted(in result);
+                }
+                catch (System.Exception)
+                {
+                    _executionObserver = null;
+                }
             }
         }
 

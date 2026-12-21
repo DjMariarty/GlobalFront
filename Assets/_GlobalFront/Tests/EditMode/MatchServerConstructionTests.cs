@@ -563,6 +563,10 @@ namespace GlobalFront.Tests.EditMode
                     new CommandHeader(PlayerOne, 1, server.CurrentTick + 1, GameCommandType.Build),
                     dozer, new BlueprintId(113), 0, 0),
                 Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: the build executes at the requested tick; the
+            // approach move is armed then (not at receipt).
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no frame at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(1));
 
             Assert.That(server.TryGetUnit(dozer, out var enRoute), Is.True);
@@ -633,7 +637,9 @@ namespace GlobalFront.Tests.EditMode
                     new CommandHeader(PlayerOne, 2, server.CurrentTick + 1, GameCommandType.Build),
                     dozer, new BlueprintId(113), 10, 0),
                 Is.EqualTo(MatchCommandRejection.None),
-                "a released dozer starts a new build immediately");
+                "a released dozer takes a new build");
+            // Audit finding 03: the new build executes at the requested tick.
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(1));
         }
 

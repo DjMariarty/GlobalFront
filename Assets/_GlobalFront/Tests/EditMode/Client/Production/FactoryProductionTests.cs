@@ -215,12 +215,19 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 BuildHeader(player, sequence: 1, tick: server.CurrentTick + 1), factory, RangerBlueprint);
 
             Assert.That(rejection, Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: acceptance books the order; it enqueues and debits
+            // at the requested tick, not at receipt.
+            Assert.That(
+                server.Production.TryGetBuildingState(factory.Value, out var atReceipt) && atReceipt.QueueCount == 0,
+                Is.True, "receipt must not enqueue");
+            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(10_000), "receipt must not debit");
+            server.ExecuteTicks(1);
             Assert.That(
                 server.Production.TryGetBuildingState(factory.Value, out var state), Is.True);
             Assert.That(state.QueueCount, Is.EqualTo(1), "the order must sit in the factory's queue");
             Assert.That(
                 server.Economy.GetCredits(player), Is.EqualTo(10_000 - ranger.Cost),
-                "the production cost is debited up front");
+                "the production cost is debited at the execution tick");
         }
 
         [Test]
@@ -230,23 +237,32 @@ namespace GlobalFront.Tests.EditMode.Client.Production
             var channel = new LocalCommandChannel(host, session);
             Assert.That(_catalog.TryGet(RangerBlueprint.Value, out var ranger), Is.True);
 
-            for (var slot = 0; slot < 9; slot++)
+            // Audit finding 03: the free slot is decided at the execution tick,
+            // so all ten orders are accepted into the schedule; the tenth refuses
+            // dynamically at T (the nine earlier ones filled the queue first).
+            var observer = new GlobalFront.Tests.EditMode.Server.RecordingExecutionObserver();
+            server.SetExecutionObserver(observer);
+            for (var slot = 0; slot < 10; slot++)
             {
                 Assert.That(
                     channel.TrySubmitProduce(
                         BuildHeader(player, sequence: (uint)(slot + 1), tick: server.CurrentTick + 1),
                         factory, RangerBlueprint),
                     Is.EqualTo(MatchCommandRejection.None),
-                    $"slot {slot} must accept");
+                    $"slot {slot} must accept into the schedule");
             }
 
-            var before = server.Economy.GetCredits(player);
-            var rejection = channel.TrySubmitProduce(
-                BuildHeader(player, sequence: 10, tick: server.CurrentTick + 1), factory, RangerBlueprint);
+            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(10_000), "no debit at receipt");
+            server.ExecuteTicks(1);
 
-            Assert.That(rejection, Is.EqualTo(MatchCommandRejection.ProductionQueueFull));
-            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(before),
-                "a refused order must net zero against the wallet");
+            Assert.That(server.Production.TryGetBuildingState(factory.Value, out var state), Is.True);
+            Assert.That(state.QueueCount, Is.EqualTo(9), "nine orders took the nine slots");
+            Assert.That(observer.TryFind(10, out var tenth), Is.True);
+            Assert.That(tenth.Rejection, Is.EqualTo(MatchCommandRejection.ProductionQueueFull),
+                "the tenth order refuses dynamically at T");
+            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(10_000 - 9 * ranger.Cost),
+                "the refused tenth order nets zero against the wallet");
+            server.SetExecutionObserver(null);
         }
 
         [Test]
@@ -254,16 +270,25 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         {
             var (server, host, session, factory, player) = StartBuilderMatch();
             var channel = new LocalCommandChannel(host, session);
+            // Audit finding 03: the deferred build/cancel now run on execution
+            // ticks. A far-away passive opponent keeps the two-owner simulation
+            // running across those ticks (a single-owner roster resolves Victory).
+            server.SpawnUnit(
+                new PlayerId(2), new GlobalFront.Core.Combat.CombatStats(100, 1, 0, 1),
+                new WorldPointMm(-150_000, 0), 500);
             Assert.That(_catalog.TryGet(BarracksBlueprint.Value, out var barracks), Is.True);
 
             var buildHeader = BuildHeader(player, sequence: 1, tick: server.CurrentTick + 1, GameCommandType.Build);
             Assert.That(
                 channel.TrySubmitBuild(buildHeader, factory, BarracksBlueprint, 4, 4),
                 Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: the build executes at the requested tick.
+            Assert.That(server.Construction.Count, Is.EqualTo(0), "no frame at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(1));
             var centre = new WorldPointMm(4 * 500 + 250, 4 * 500 + 250);
             Assert.That(server.Placement.IsPointOccupied(centre), Is.True,
-                "the frame occupies its cells from tick 0");
+                "the frame occupies its cells from the execution tick");
 
             var afterBuild = server.Economy.GetCredits(player);
 
@@ -275,6 +300,9 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 channel.TrySubmitCancel(cancelHeader, siteEntity, slotIndex: -1),
                 Is.EqualTo(MatchCommandRejection.None));
 
+            // Audit finding 03: the cancel executes at the requested tick.
+            Assert.That(server.Construction.Count, Is.EqualTo(1), "the site still stands at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(0), "the site is gone");
             Assert.That(server.Placement.IsPointOccupied(centre), Is.False,
                 "the grid cells are freed");
@@ -287,6 +315,11 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         {
             var (server, host, session, factory, player) = StartFactoryMatch();
             var channel = new LocalCommandChannel(host, session);
+            // Audit finding 03: a far-away passive opponent keeps the two-owner
+            // simulation running across the produce/cancel execution ticks.
+            server.SpawnUnit(
+                new PlayerId(2), new GlobalFront.Core.Combat.CombatStats(100, 1, 0, 1),
+                new WorldPointMm(-150_000, 0), 500);
             Assert.That(_catalog.TryGet(RangerBlueprint.Value, out var ranger), Is.True);
 
             Assert.That(
@@ -294,6 +327,9 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                     BuildHeader(player, sequence: 1, tick: server.CurrentTick + 1),
                     factory, RangerBlueprint),
                 Is.EqualTo(MatchCommandRejection.None));
+            // Audit finding 03: the produce debits at the execution tick.
+            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(10_000), "no debit at receipt");
+            server.ExecuteTicks(1);
             var afterProduce = server.Economy.GetCredits(player);
             Assert.That(afterProduce, Is.EqualTo(10_000 - ranger.Cost));
 
@@ -303,6 +339,9 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                     factory, slotIndex: 0),
                 Is.EqualTo(MatchCommandRejection.None));
 
+            // Audit finding 03: the cancel refunds at the execution tick.
+            Assert.That(server.Economy.GetCredits(player), Is.EqualTo(afterProduce), "no refund at receipt");
+            server.ExecuteTicks(1);
             Assert.That(server.Economy.GetCredits(player), Is.EqualTo(10_000),
                 "the production cancel refunds in full");
             Assert.That(

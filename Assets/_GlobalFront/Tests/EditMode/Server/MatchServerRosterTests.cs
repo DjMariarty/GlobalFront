@@ -108,11 +108,23 @@ namespace GlobalFront.Tests.EditMode.Server
 
                 var fifthBuilder = new EntityId((ulong)builderIds[4]);
                 SpawnBuilder(server, fifthBuilder);
+                // Audit finding 03: the class ceiling is decided at the execution
+                // tick, so the fifth order is accepted and refuses dynamically at T.
+                var observer = new RecordingExecutionObserver();
+                server.SetExecutionObserver(observer);
                 Assert.That(
                     server.TryOrderBuild(
                         BuildHeader(99), fifthBuilder, new BlueprintId(blueprintId), 40, 0),
-                    Is.EqualTo(MatchCommandRejection.ConstructionRejected),
-                    $"blueprint {blueprintId}: the fifth secondary building is cut off server-side");
+                    Is.EqualTo(MatchCommandRejection.None),
+                    $"blueprint {blueprintId}: the fifth order is accepted; the ceiling is decided at T");
+                server.ExecuteTicks(1);
+
+                Assert.That(observer.TryFind(99, out var fifth), Is.True);
+                Assert.That(fifth.Rejection, Is.EqualTo(MatchCommandRejection.ConstructionRejected),
+                    $"blueprint {blueprintId}: the fifth secondary building is cut off server-side at T");
+                Assert.That(server.Construction.Count, Is.EqualTo(4),
+                    "only the four accepted orders started sites");
+                server.SetExecutionObserver(null);
             }
         }
 

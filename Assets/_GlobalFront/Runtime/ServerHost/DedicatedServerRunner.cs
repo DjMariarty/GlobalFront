@@ -312,6 +312,9 @@ namespace GlobalFront.DedicatedServer
             // a lobby departure shifted the ids ([2, 3, ...]).
             _host = new ServerHost(tickRate, teamRelation);
             _transportHost = new ServerTransportHost(_carrier, _host.Sessions, _host.Server);
+            // Audit finding 03 (P0): the transport refuses commands while the
+            // host is tactically paused, reading the live state from the host.
+            _transportHost.MatchPausedProvider = () => _host.IsPaused;
 
             // The forming match admits exactly the players the topology needs:
             // SessionManager.TryStartMatch requires the template owners to

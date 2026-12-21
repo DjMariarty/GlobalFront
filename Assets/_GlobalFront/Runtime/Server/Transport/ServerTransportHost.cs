@@ -54,6 +54,18 @@ namespace GlobalFront.Server.Transport
         /// <summary>Optional provider for active keyframe sequence generation on reconnect response.</summary>
         public Func<SessionId, ushort> KeyframeSeqProvider { get; set; }
 
+        /// <summary>
+        /// Audit finding 03 (P0), subpackage 1B: minimal dependency giving the
+        /// transport the host's live tactical-pause state. The composition root
+        /// wires it to <c>ServerHost.IsPaused</c>; while it returns true, an
+        /// otherwise-valid session's command is refused with
+        /// <see cref="SessionRejection.MatchNotRunning"/> /
+        /// <see cref="MatchCommandRejection.SessionRejected"/> before it enters
+        /// <see cref="MatchServer"/> (no schedule mutation, no sequence spent).
+        /// Null means "never paused" — only for harnesses with no real host.
+        /// </summary>
+        public Func<bool> MatchPausedProvider { get; set; }
+
         /// <summary>Raised on the host thread when a session is lost/closed.</summary>
         public event Action<SessionId, TransportDisconnectReason> SessionDetached;
 
@@ -666,6 +678,23 @@ namespace GlobalFront.Server.Transport
                     wire.Header.Player,
                     wire.Header.Sequence,
                     gate,
+                    MatchCommandRejection.SessionRejected);
+                return;
+            }
+
+            // Audit finding 03 (P0): the same tactical-pause policy as the six
+            // local ServerHost.TrySession* gates, applied to all seven wire
+            // command branches. An otherwise-valid session is refused before
+            // entering MatchServer while the host is paused — no schedule
+            // mutation, no sequence consumed. Runs after the session gate so a
+            // fake/foreign session keeps its original rejection priority.
+            if (MatchPausedProvider != null && MatchPausedProvider())
+            {
+                SendCommandAck(
+                    binding,
+                    wire.Header.Player,
+                    wire.Header.Sequence,
+                    SessionRejection.MatchNotRunning,
                     MatchCommandRejection.SessionRejected);
                 return;
             }

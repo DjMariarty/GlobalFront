@@ -132,6 +132,10 @@ namespace GlobalFront.Tests.EditMode.Client
                     builderEntity, BarracksBlueprint, gridCellX: -100, gridCellZ: 0, tick, runner.CommandSink),
                 Is.True);
 
+            // Audit finding 03: the build is accepted into the schedule and
+            // executes at the requested tick — advance one tick to materialize
+            // the frame before reading its effects.
+            server.ExecuteTicks(1);
             var siteEntityId = server.Construction.GetAt(0).BuildingEntityId;
             Assert.That(server.Construction.Count, Is.EqualTo(1));
             var centre = new WorldPointMm(-100 * 500 + 250, 0 * 500 + 250);
@@ -157,6 +161,8 @@ namespace GlobalFront.Tests.EditMode.Client
             Assert.That(
                 runner.Selection.TryIssueProduce(barracksEntity, RangerBlueprint, tick, runner.CommandSink),
                 Is.True);
+            // Audit finding 03: the produce executes at the requested tick.
+            server.ExecuteTicks(1);
             Assert.That(server.Economy.GetCredits(runner.LocalPlayer),
                 Is.EqualTo(10_000 - barracks.Cost - ranger.Cost));
             Assert.That(
@@ -167,6 +173,8 @@ namespace GlobalFront.Tests.EditMode.Client
             tick = runner.CurrentTick + 1ul;
             Assert.That(
                 runner.Selection.TryIssueCancel(barracksEntity, 0, tick, runner.CommandSink), Is.True);
+            // Audit finding 03: the cancel executes at the requested tick.
+            server.ExecuteTicks(1);
             Assert.That(server.Economy.GetCredits(runner.LocalPlayer),
                 Is.EqualTo(10_000 - barracks.Cost), "the production cancel refunds in full");
             Assert.That(

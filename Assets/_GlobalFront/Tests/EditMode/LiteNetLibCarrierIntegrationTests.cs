@@ -63,7 +63,9 @@ namespace GlobalFront.Tests.EditMode
 
             var transportHost = new ServerTransportHost(serverCarrier, host.Sessions, host.Server)
             {
-                AutoJoinMatch = match
+                AutoJoinMatch = match,
+                // Audit finding 03 (P0): real host pause state, not constant false.
+                MatchPausedProvider = () => host.IsPaused
             };
             transportHost.StartServer();
 
@@ -203,7 +205,9 @@ namespace GlobalFront.Tests.EditMode
 
             var transportHost = new ServerTransportHost(serverCarrier, host.Sessions, host.Server)
             {
-                AutoJoinMatch = match
+                AutoJoinMatch = match,
+                // Audit finding 03 (P0): real host pause state, not constant false.
+                MatchPausedProvider = () => host.IsPaused
             };
             transportHost.StartServer();
 
