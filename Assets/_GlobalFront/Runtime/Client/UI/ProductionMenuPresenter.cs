@@ -487,20 +487,21 @@ namespace GlobalFront.Client.UI
         }
 
         /// <summary>
-        /// Collects the factory's or barracks' unit rows — the faction's, the role's
-        /// category (infantry for barracks, vehicles for factories) — ascending by
-        /// blueprint id, and writes the button labels. Runs once per selection
-        /// change, off the per-frame allocation budget.
+        /// Collects the factory's or barracks' unit rows — ascending by blueprint
+        /// id — and writes the button labels. Runs once per selection change, off
+        /// the per-frame allocation budget.
+        ///
+        /// Audit 8dabda4 finding 01 (P0): the filter is the SAME default-deny
+        /// matrix the server gate enforces (<see cref="ProductionRules"/>), not a
+        /// client-only rule — every button shown here is an order the server
+        /// accepts. The selected building belongs to the local player, so its
+        /// faction stands in for the player faction.
         /// </summary>
         private void RefreshEntries(BlueprintId buildingBlueprint, BlueprintDefinition buildingDefinition)
         {
             _hasShownBlueprint = true;
             _shownBlueprint = buildingBlueprint;
             _entryCount = 0;
-
-            var unitCategory = FactionRosterCompletenessValidator.IsBarracksBlueprint(buildingBlueprint.Value)
-                ? BlueprintCategory.Infantry
-                : BlueprintCategory.Vehicle;
 
             var copyCount = _catalog.CopyBlueprintIds(_idBuffer);
             for (var index = 0; index < copyCount && _entryCount < MaxButtons; index++)
@@ -510,8 +511,8 @@ namespace GlobalFront.Client.UI
                     continue;
                 }
 
-                if (definition.Faction != buildingDefinition.Faction ||
-                    definition.Category != unitCategory)
+                if (!ProductionRules.CanProduceBlueprint(
+                        buildingDefinition, definition, buildingDefinition.Faction))
                 {
                     continue;
                 }

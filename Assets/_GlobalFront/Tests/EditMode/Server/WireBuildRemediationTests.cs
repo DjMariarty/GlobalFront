@@ -318,8 +318,11 @@ namespace GlobalFront.Tests.EditMode.Server
                     // Sequence 2: the build order committed sequence 1, and
                     // TryScheduleProduction commits the sequence before its
                     // payload gates — a replayed 1 would read as DuplicateSequence.
+                    // Audit 8dabda4 finding 01: the product is the USA factory's
+                    // OWN-faction vehicle (101 Crusader) — the production matrix
+                    // now refuses a cross-faction product (the old 401 T-90M).
                     ProduceHeader(2, server.CurrentTick + 1),
-                    new EntityId(factory.Entity.Value), new BlueprintId(401)),
+                    new EntityId(factory.Entity.Value), new BlueprintId(101)),
                 Is.EqualTo(MatchCommandRejection.None),
                 "the wire-built factory accepts Produce orders — no UnknownEntity");
         }
@@ -606,7 +609,7 @@ namespace GlobalFront.Tests.EditMode.Server
         {
             var server = CreateServer();
 
-            // Eight living hackers; the factory queue carries the rest.
+            // Eight living hackers; the barracks queue carries the rest.
             for (var index = 0; index < 8; index++)
             {
                 server.SpawnUnit(
@@ -615,7 +618,19 @@ namespace GlobalFront.Tests.EditMode.Server
                     false, UnitKinds.Hacker);
             }
 
-            SpawnCompletedFactory(server);
+            // Audit 8dabda4 finding 01: the hacker (219) is China INFANTRY, so
+            // it queues from a China barracks (213), not the Russia factory the
+            // old setup used — the production matrix now refuses both the
+            // cross-faction and the factory→infantry mismatch. The barracks
+            // draws no power, so no reactor is needed; the cap is exercised at
+            // enqueue time, before any production tick.
+            Assert.That(
+                server.TryStartBuilding(
+                    PlayerOne, 800, new WorldPointMm(0, 0),
+                    new BuildingFootprint(2000, 2000), ConstructionMethod.Modular,
+                    1000, 500, 0, true, null, UnitKinds.BaseStructure, 213, out var rejection),
+                Is.True, $"barracks start must succeed: {rejection}");
+            server.ExecuteTicks(2);
 
             var hackersQueued = 0;
             for (var order = 1; order <= 8; order++)

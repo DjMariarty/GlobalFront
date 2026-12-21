@@ -258,6 +258,13 @@ namespace GlobalFront.Client
                     // exactly like the 402-unit path above, just with the starting
                     // base config: faction HQ, builder, $10,000 per side.
                     var rtsOwners = new[] { local, opponent };
+                    // Audit 8dabda4 finding 05: this path starts the match
+                    // manually (AutoStartMatch is off), so it must install the
+                    // PlayerId-keyed faction map itself — a factions:null RTS
+                    // lobby provisions USA rows, and the simulation must gate
+                    // by those same factions before the first tick.
+                    host.SetPlayerFactions(
+                        DedicatedServerRunner.BuildFactionsByPlayerId(rtsOwners, slotFactions: null));
                     if (!host.TryStartSessionMatch(
                             _server.Match,
                             DedicatedServerRunner.BuildRtsStartingRoster(

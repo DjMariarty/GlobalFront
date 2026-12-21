@@ -533,6 +533,17 @@ namespace GlobalFront.Server
         }
 
         /// <summary>
+        /// Audit 8dabda4 finding 05 (P1): pre-start pass-through to
+        /// <see cref="MatchServer.SetPlayerFactions"/>. The hosting layer
+        /// re-keys its lobby's slot-indexed faction table by PlayerId and
+        /// installs it here before <see cref="TryStartSessionMatch"/>; the
+        /// constructor overload keeps working for hosts that already own a
+        /// PlayerId-keyed table.
+        /// </summary>
+        public void SetPlayerFactions(byte[] playerFactionsByPlayerId) =>
+            _server.SetPlayerFactions(playerFactionsByPlayerId);
+
+        /// <summary>
         /// Initializes the match from a <see cref="MatchConfig"/>, delegating
         /// to <see cref="MatchServer.InitializeMatch"/>. The server creates
         /// all units and assigns EntityIds authoritatively. Returns the

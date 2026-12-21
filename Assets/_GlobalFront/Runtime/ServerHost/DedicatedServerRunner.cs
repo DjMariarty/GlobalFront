@@ -135,9 +135,15 @@ namespace GlobalFront.DedicatedServer
 
         /// <summary>
         /// N-02: the lobby's faction per player slot (indexed by slot, the
-        /// same order <paramref name="owners"/> arrives in at match start).
-        /// Null keeps the faction-less server (faction-gated rules disabled).
-        /// Set before <see cref="Initialize"/>.
+        /// same order the sorted owners arrive in at match start). Null keeps
+        /// the faction-less server (faction-gated rules disabled). Set before
+        /// <see cref="Initialize"/>.
+        ///
+        /// Audit 8dabda4 finding 05 (P1): this table is SLOT-indexed and never
+        /// reaches the simulation raw — <see cref="TryStartMatchWhenReady"/>
+        /// re-keys it by PlayerId through <see cref="BuildFactionsByPlayerId"/>
+        /// (same per-slot USA fallback <see cref="BuildRtsStartingRoster"/>
+        /// provisions) and installs it on the host before the match starts.
         /// </summary>
         public byte[] PlayerFactions { get; set; }
 
@@ -298,7 +304,13 @@ namespace GlobalFront.DedicatedServer
             }
 
             _teamRelation = teamRelation;
-            _host = new ServerHost(tickRate, teamRelation, PlayerFactions);
+            // Audit 8dabda4 finding 05 (P1): PlayerFactions is SLOT-indexed,
+            // but the simulation keys factions by PlayerId.Value. The table is
+            // re-keyed from the actual sorted lobby owners in
+            // TryStartMatchWhenReady and installed before the match starts —
+            // passing the raw slot array here misassigned every faction once
+            // a lobby departure shifted the ids ([2, 3, ...]).
+            _host = new ServerHost(tickRate, teamRelation);
             _transportHost = new ServerTransportHost(_carrier, _host.Sessions, _host.Server);
 
             // The forming match admits exactly the players the topology needs:
@@ -488,6 +500,24 @@ namespace GlobalFront.DedicatedServer
 
             var owners = _joinedPlayers.ToArray();
             Array.Sort(owners, (left, right) => left.Value.CompareTo(right.Value));
+
+            // Audit 8dabda4 finding 05 (P1): install the PlayerId-keyed faction
+            // map before the match starts. The lobby table is slot-indexed and
+            // the sorted owners are the same slot order BuildRtsStartingRoster
+            // provisions, so slot i's faction belongs to owners[i] — never to
+            // PlayerId i.
+            //
+            // An RTS starting-base match ALWAYS gets the map, even for a
+            // factions:null lobby: the roster provisions USA rows in that case,
+            // so the simulation must gate by those same USA factions (a USA
+            // builder may not raise China/Russia buildings). The prototype
+            // armies keep the legacy faction-less behaviour unless the host
+            // explicitly declares a table.
+            if (RosterMode == MatchRosterMode.RtsStartingBase || PlayerFactions != null)
+            {
+                _host.SetPlayerFactions(BuildFactionsByPlayerId(owners, PlayerFactions));
+            }
+
             var config = RosterMode == MatchRosterMode.RtsStartingBase
                 ? BuildRtsStartingRoster(
                     owners, PlayerFactions, TopologyMode, DefaultStartingCredits)
@@ -691,11 +721,7 @@ namespace GlobalFront.DedicatedServer
                         side * ArmySeparationMm * (1 + (slot / 2)), 0);
                 }
 
-                var faction = factions != null &&
-                              slot < factions.Count &&
-                              FactionId.IsValid(factions[slot])
-                    ? factions[slot]
-                    : FactionId.USA;
+                var faction = ResolveSlotFaction(factions, slot);
 
                 var hqBlueprint =
                     FactionRosterCompletenessValidator.GetHqBlueprintId(faction);
@@ -733,6 +759,74 @@ namespace GlobalFront.DedicatedServer
             }
 
             return new MatchConfig(DefaultUnitStats, units, startingCredits);
+        }
+
+        /// <summary>
+        /// Audit 8dabda4 finding 05 (P1): the single source of truth for the
+        /// PlayerId → faction map the simulation gates read. The lobby table
+        /// is slot-indexed; the sorted <paramref name="owners"/> are the same
+        /// slot order <see cref="BuildRtsStartingRoster"/> provisions, and each
+        /// slot resolves through the SAME <see cref="ResolveSlotFaction"/> rule
+        /// the roster uses (USA fallback for a null/short/invalid table). So a
+        /// factions:null RTS lobby maps every owner to USA — exactly the
+        /// buildings it provisions — and a USA builder cannot raise a foreign
+        /// faction's row. Indices without a live player stay
+        /// <see cref="FactionId.None"/> (PlayerId 0 is invalid anyway).
+        /// </summary>
+        public static byte[] BuildFactionsByPlayerId(
+            IReadOnlyList<PlayerId> owners,
+            IReadOnlyList<byte> slotFactions)
+        {
+            if (owners == null)
+            {
+                throw new ArgumentNullException(nameof(owners));
+            }
+
+            if (owners.Count == 0)
+            {
+                throw new ArgumentException("at least one player is required", nameof(owners));
+            }
+
+            var highestId = 0;
+            for (var slot = 0; slot < owners.Count; slot++)
+            {
+                if (!owners[slot].IsValid)
+                {
+                    throw new ArgumentException("owner must be valid", nameof(owners));
+                }
+
+                if (owners[slot].Value > highestId)
+                {
+                    highestId = owners[slot].Value;
+                }
+            }
+
+            // byte[] zero-initialises to FactionId.None for the gaps.
+            var byPlayerId = new byte[highestId + 1];
+            for (var slot = 0; slot < owners.Count; slot++)
+            {
+                byPlayerId[owners[slot].Value] = ResolveSlotFaction(slotFactions, slot);
+            }
+
+            return byPlayerId;
+        }
+
+        /// <summary>
+        /// The single per-slot faction rule shared by the RTS roster
+        /// provisioning (<see cref="BuildRtsStartingRoster"/>) and the
+        /// PlayerId-keyed simulation map (<see cref="BuildFactionsByPlayerId"/>):
+        /// a declared, valid slot faction wins; a null table, a short table or
+        /// an invalid slot value all fall back to USA. Keeping one rule means
+        /// the map can never disagree with the buildings the roster actually
+        /// provisions — a factions:null RTS lobby is USA on both sides.
+        /// </summary>
+        private static byte ResolveSlotFaction(IReadOnlyList<byte> factions, int slot)
+        {
+            return factions != null &&
+                   slot < factions.Count &&
+                   FactionId.IsValid(factions[slot])
+                ? factions[slot]
+                : FactionId.USA;
         }
 
         private void OnDestroy() => Shutdown();

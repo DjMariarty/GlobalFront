@@ -1956,10 +1956,18 @@ namespace GlobalFront.Client.Presentation
         /// </summary>
         private void StartRtsStartingBaseMatch()
         {
+            var owners = new[] { _localPlayer, _enemyPlayer };
             var config = DedicatedServerRunner.BuildRtsStartingRoster(
-                new[] { _localPlayer, _enemyPlayer },
+                owners,
                 factions: null,
                 MatchTopologyMode.Skirmish1v1);
+
+            // Audit 8dabda4 finding 05: the loopback slice plays the same match
+            // a networked client joins, so it installs the same PlayerId-keyed
+            // faction map before the start — a factions:null RTS lobby is USA
+            // on both sides, and the build/produce gates must enforce it.
+            _host.SetPlayerFactions(
+                DedicatedServerRunner.BuildFactionsByPlayerId(owners, slotFactions: null));
 
             if (!_host.TryStartSessionMatch(_match, config, out var entityIds) ||
                 entityIds.Length != _unitCount)

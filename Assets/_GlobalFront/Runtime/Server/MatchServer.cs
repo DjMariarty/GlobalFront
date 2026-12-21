@@ -375,12 +375,23 @@ namespace GlobalFront.Server
         /// <summary>
         /// Faction per player indexed by <see cref="PlayerId.Value"/>
         /// (Step 5.5.3); null when the host does not declare factions, which
-        /// disables faction-gated rules such as the Horde Bonus.
+        /// disables faction-gated rules such as the Horde Bonus. Installed
+        /// through <see cref="SetPlayerFactions"/> before the match starts
+        /// (audit 8dabda4 finding 05: the lobby's slot-indexed table must be
+        /// re-keyed by PlayerId first — lobby departures shift the ids).
         /// </summary>
-        private readonly byte[] _playerFactions;
+        private byte[] _playerFactions;
 
         /// <summary>True while any declared player is China: gates the horde recount walk.</summary>
         private bool _hordeFactionPresent;
+
+        /// <summary>
+        /// Audit 8dabda4 finding 05: set once <see cref="InitializeMatch"/> spawns
+        /// the roster. The faction map is a pre-start decision — forming-phase
+        /// ticks may advance <see cref="CurrentTick"/> while it is still being
+        /// configured, but once the match is live the map is frozen.
+        /// </summary>
+        private bool _matchInitialized;
 
         /// <param name="combatRelation">
         /// Hostility and termination policy for this match, defaulting to
@@ -409,17 +420,7 @@ namespace GlobalFront.Server
         {
             _combatRelation = combatRelation ?? SkirmishCombatRelation.Instance;
             _blueprintCatalog = blueprintCatalog ?? DefaultBlueprintCatalog.Create();
-            if (playerFactionsByPlayerId != null)
-            {
-                _playerFactions = (byte[])playerFactionsByPlayerId.Clone();
-                for (var index = 0; index < _playerFactions.Length; index++)
-                {
-                    if (_playerFactions[index] == FactionId.China)
-                    {
-                        _hordeFactionPresent = true;
-                    }
-                }
-            }
+            SetPlayerFactions(playerFactionsByPlayerId);
 
             _buildingPlacement = new BuildingPlacementRegistry();
             _powerLedger = new PowerLedger();
@@ -450,6 +451,69 @@ namespace GlobalFront.Server
         /// matches; null disables the gate.
         /// </summary>
         public void SetVisibilityFilter(IReplicationFilter filter) => _visibilityFilter = filter;
+
+        /// <summary>
+        /// Audit 8dabda4 finding 05 (P1): installs the PlayerId-keyed faction
+        /// map. The dedicated lobby owns a SLOT-indexed table, but every
+        /// simulation gate keys by <see cref="PlayerId.Value"/> — after a
+        /// lobby departure the ids shift ([2, 3, ...]) and the raw slot array
+        /// misassigns factions (and lets the last player bypass the build
+        /// gate past the array's end). The hosting layer re-keys the table
+        /// from the actual sorted owners and calls this BEFORE the match
+        /// starts; the constructor keeps the same contract for direct hosts.
+        ///
+        /// Safe to call again before the roster spawns — even while
+        /// forming-phase ticks have already advanced <see cref="CurrentTick"/>:
+        /// the horde-presence flag is re-derived from the new table on every
+        /// call, so a retry of a failed match start never leaves a stale flag.
+        /// Once <see cref="InitializeMatch"/> has spawned the roster the map is
+        /// frozen and a further call throws. Null clears the map (faction-gated
+        /// rules disabled). The array is cloned — the caller's lobby table
+        /// stays its own.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// Thrown when the match has already been initialized (the roster is
+        /// live); the faction map is a pre-start decision.
+        /// </exception>
+        public void SetPlayerFactions(byte[] playerFactionsByPlayerId)
+        {
+            if (_matchInitialized)
+            {
+                throw new InvalidOperationException(
+                    "SetPlayerFactions is a pre-start decision: the match roster is already live.");
+            }
+
+            if (playerFactionsByPlayerId == null)
+            {
+                _playerFactions = null;
+                _hordeFactionPresent = false;
+            }
+            else
+            {
+                _playerFactions = (byte[])playerFactionsByPlayerId.Clone();
+                _hordeFactionPresent = false;
+                for (var index = 0; index < _playerFactions.Length; index++)
+                {
+                    if (_playerFactions[index] == FactionId.China)
+                    {
+                        _hordeFactionPresent = true;
+                    }
+                }
+            }
+
+            // The per-tick recount skips out entirely while no China is
+            // declared, so a table that REMOVES China must drop the stale
+            // neighbor counts here — otherwise the last recount's counts
+            // would keep granting the horde bonus to a now-faction-less
+            // roster. One-time reconfigure cost, never on the tick path.
+            if (!_hordeFactionPresent)
+            {
+                for (var index = 0; index < _orderedUnits.Count; index++)
+                {
+                    _orderedUnits[index].HordeNeighborCount = 0;
+                }
+            }
+        }
 
         private sealed class UnitRecord
         {
@@ -704,6 +768,9 @@ namespace GlobalFront.Server
                 }
             }
 
+            // Audit 8dabda4 finding 05: the roster is live — the faction map is
+            // now frozen (SetPlayerFactions refuses further changes).
+            _matchInitialized = true;
             return entityIds;
         }
 
@@ -1785,14 +1852,25 @@ namespace GlobalFront.Server
                 return MatchCommandRejection.BuilderRequired;
             }
 
-            // M2 remediation (P1-08): a blueprint authored for another faction
-            // is refused; neutral rows (FactionId.None) stay orderable by
-            // everyone. Hosts that run without a faction table keep the
-            // pre-remediation behaviour — there is no faction data to compare.
+            // Audit 8dabda4 finding 05 (P1): neutral map objects (the 1/2/10/11
+            // world rows) are scenery, not player construction — a Build order
+            // for a FactionId.None row is a malformed payload regardless of
+            // the host's faction table.
+            if (definition.Faction == FactionId.None)
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            // M2 remediation (P1-08), re-keyed by audit finding 05: a blueprint
+            // authored for another faction is refused. Fail-closed on coverage:
+            // a player the faction table does not cover cannot prove its
+            // faction, so the order is refused instead of silently skipping the
+            // gate (the old bounds check let the last lobby player bypass it
+            // entirely). Hosts without a faction table keep the pre-remediation
+            // behaviour — there is no faction data to compare.
             if (_playerFactions != null &&
-                header.Player.Value < _playerFactions.Length &&
-                definition.Faction != FactionId.None &&
-                _playerFactions[header.Player.Value] != definition.Faction)
+                (header.Player.Value >= _playerFactions.Length ||
+                 _playerFactions[header.Player.Value] != definition.Faction))
             {
                 return MatchCommandRejection.FactionMismatch;
             }
@@ -1979,6 +2057,87 @@ namespace GlobalFront.Server
             if (definition.BuildTimeTicks > ushort.MaxValue)
             {
                 return MatchCommandRejection.InvalidPayload;
+            }
+
+            // Audit 8dabda4 finding 01 (P0): the producer must be the player's
+            // own living, completed, registered production building, and the
+            // product must pass the SAME default-deny matrix the production
+            // menu shows (ProductionRules.CanProduceBlueprint). Both checks run
+            // BEFORE the credit debit below, so a rejected order nets zero
+            // against the wallet, the queue and _units. Before this gate the
+            // server accepted any non-Building blueprint from any registered
+            // building — a USA barracks queued Chinese infantry, tanks,
+            // defenses and superweapons — while the role/faction filter lived
+            // only in the client.
+            if (!_units.TryGetValue(factory, out var producer))
+            {
+                return MatchCommandRejection.UnknownEntity;
+            }
+
+            if (producer.Combat.Owner.Value != header.Player.Value)
+            {
+                return MatchCommandRejection.NotEntityOwner;
+            }
+
+            if (!producer.Combat.IsAlive)
+            {
+                return MatchCommandRejection.EntityNotAlive;
+            }
+
+            if (_construction.TryGet(factory.Value, out _))
+            {
+                return MatchCommandRejection.BuildingNotCompleted;
+            }
+
+            if (!_production.TryGetBuildingState(factory.Value, out _))
+            {
+                return MatchCommandRejection.UnknownEntity;
+            }
+
+            if (!_blueprintCatalog.TryGet(
+                    new BlueprintId(producer.BlueprintId), out var producerDefinition))
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            var playerFaction = FactionId.None;
+            if (_playerFactions != null)
+            {
+                // Fail-closed on coverage AND on a slot that declares no valid
+                // faction, exactly like the build gate: a player the table does
+                // not cover, or whose slot is None / an out-of-range value,
+                // cannot prove a faction and may not produce. Passing such a
+                // slot's None into the matrix would read as "no player
+                // constraint" and wrongly accept the order (the Codex-review
+                // defect: a [None, None] map let player 1 queue from a USA
+                // barracks). The faction-less host (_playerFactions == null)
+                // keeps the legacy unconstrained behaviour; the pure predicate's
+                // None semantics are unchanged.
+                if (header.Player.Value >= _playerFactions.Length ||
+                    !FactionId.IsValid(_playerFactions[header.Player.Value]))
+                {
+                    return MatchCommandRejection.FactionMismatch;
+                }
+
+                playerFaction = _playerFactions[header.Player.Value];
+            }
+
+            if (!ProductionRules.CanProduceBlueprint(
+                    producerDefinition, definition, playerFaction))
+            {
+                // A faction disagreement is a FactionMismatch; a wrong building
+                // role, product category or stationary product is a malformed
+                // payload. The matrix already refused — classify the reason.
+                var factionConflict =
+                    producerDefinition.Faction == FactionId.None ||
+                    definition.Faction == FactionId.None ||
+                    producerDefinition.Faction != definition.Faction ||
+                    (playerFaction != FactionId.None &&
+                     (producerDefinition.Faction != playerFaction ||
+                      definition.Faction != playerFaction));
+                return factionConflict
+                    ? MatchCommandRejection.FactionMismatch
+                    : MatchCommandRejection.InvalidPayload;
             }
 
             // Step 5.5.3: China's hacker roster is capped at the 4-Internet-
