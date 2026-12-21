@@ -146,6 +146,63 @@ namespace GlobalFront.Core.Structures
                     $"Base work per tick must be within (0, {MaxWorkPerTick}].");
             }
 
+            return TryStartCore(
+                buildingEntityId, owner, center, footprint, method,
+                baseWorkPerTick, targetWork: 0, paidCost, out rejection);
+        }
+
+        /// <summary>
+        /// Audit finding 07 (P1), subpackage 1C: starts a construction in EXACT
+        /// duration mode. The site accumulates integer work coefficients
+        /// (Modular: 1000 while powered else 0; DozerWorker: the presence ladder
+        /// 0/1000/1600/2000, power-independent) against
+        /// <c>targetWork = buildTimeTicks * 1000</c> and completes the tick the
+        /// accumulated work reaches the target — no <c>1000 / T</c> rounding, so
+        /// a T-tick blueprint takes exactly T active work steps. The external
+        /// <see cref="ConstructionSiteState.BuildProgressMilli"/> is derived as
+        /// <c>min(1000, accumulatedWork * 1000 / targetWork)</c> and never feeds
+        /// the next step. A zero duration is refused (no division by zero, no
+        /// partial site); the legacy explicit-rate contract above is untouched.
+        /// </summary>
+        public bool TryStartExactConstruction(
+            ulong buildingEntityId,
+            PlayerId owner,
+            WorldPointMm center,
+            BuildingFootprint footprint,
+            ConstructionMethod method,
+            uint buildTimeTicks,
+            int paidCost,
+            out ConstructionStartRejection rejection)
+        {
+            if (buildTimeTicks == 0)
+            {
+                rejection = ConstructionStartRejection.InvalidWorkRate;
+                return false;
+            }
+
+            return TryStartCore(
+                buildingEntityId, owner, center, footprint, method,
+                baseWorkPerTick: 0, targetWork: (long)buildTimeTicks * 1000L, paidCost, out rejection);
+        }
+
+        /// <summary>
+        /// Shared placement transaction for both duration modes (audit finding
+        /// 07): every gate runs before the first mutation, the placement record
+        /// is written before the site row, and a rejected start leaves no
+        /// orphaned placement. <paramref name="targetWork"/> &gt; 0 selects the
+        /// exact mode; 0 keeps the legacy base-rate mode.
+        /// </summary>
+        private bool TryStartCore(
+            ulong buildingEntityId,
+            PlayerId owner,
+            WorldPointMm center,
+            BuildingFootprint footprint,
+            ConstructionMethod method,
+            int baseWorkPerTick,
+            long targetWork,
+            int paidCost,
+            out ConstructionStartRejection rejection)
+        {
             if (paidCost < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(paidCost), paidCost, "Paid cost must not be negative.");
@@ -198,7 +255,8 @@ namespace GlobalFront.Core.Structures
             }
 
             _sites[_count] = new SiteRecord(
-                buildingEntityId, owner, snappedCenter, footprint, 0, baseWorkPerTick, paidCost, method, 0, true);
+                buildingEntityId, owner, snappedCenter, footprint, 0, baseWorkPerTick, paidCost, method, 0, true,
+                targetWork, accumulatedWork: 0);
             _count++;
             rejection = ConstructionStartRejection.None;
             return true;
@@ -301,6 +359,33 @@ namespace GlobalFront.Core.Structures
                 {
                     isPowered = true;
                     multiplier = WorkMultiplierPermille(present);
+                }
+
+                if (site.TargetWork > 0)
+                {
+                    // Audit finding 07 (P1): exact duration mode. The integer
+                    // coefficient accumulates against targetWork = T * 1000; the
+                    // external per-mille progress is derived from the accumulated
+                    // work and never feeds the next step. Completion is decided
+                    // by the accumulated work, not by the rounded progress.
+                    long accumulated = site.AccumulatedWork + multiplier;
+                    int exactProgress = (int)Math.Min(
+                        CompletedMilli, accumulated * 1000L / site.TargetWork);
+                    site = site.WithExactTickOutcome(accumulated, exactProgress, present, isPowered);
+                    if (accumulated >= site.TargetWork)
+                    {
+                        _completedScratch[_completedCount] = site.BuildingEntityId;
+                        _completedCount++;
+                        _fsm.UnassignSite(site.BuildingEntityId);
+                        RemoveSiteAt(i);
+                    }
+                    else
+                    {
+                        _sites[i] = site;
+                        i++;
+                    }
+
+                    continue;
                 }
 
                 long scaled = (long)site.BaseWorkPerTick * multiplier;
@@ -525,7 +610,9 @@ namespace GlobalFront.Core.Structures
                 int paidCost,
                 ConstructionMethod method,
                 int presentBuilders,
-                bool isPowered)
+                bool isPowered,
+                long targetWork,
+                long accumulatedWork)
             {
                 BuildingEntityId = buildingEntityId;
                 Owner = owner;
@@ -537,6 +624,8 @@ namespace GlobalFront.Core.Structures
                 Method = method;
                 PresentBuilders = presentBuilders;
                 IsPowered = isPowered;
+                TargetWork = targetWork;
+                AccumulatedWork = accumulatedWork;
             }
 
             public ulong BuildingEntityId { get; }
@@ -559,11 +648,34 @@ namespace GlobalFront.Core.Structures
 
             public bool IsPowered { get; }
 
+            /// <summary>
+            /// Audit finding 07: exact-mode target work (T * 1000); 0 selects the
+            /// legacy base-rate mode. Carried verbatim through every copy.
+            /// </summary>
+            public long TargetWork { get; }
+
+            /// <summary>
+            /// Audit finding 07: exact-mode accumulated integer work; the source
+            /// of both completion and the derived external progress. Carried
+            /// verbatim through every copy (including the swap-and-pop tail move).
+            /// </summary>
+            public long AccumulatedWork { get; }
+
             public SiteRecord WithTickOutcome(int buildProgressMilli, int presentBuilders, bool isPowered)
             {
                 return new SiteRecord(
                     BuildingEntityId, Owner, Center, Footprint,
-                    buildProgressMilli, BaseWorkPerTick, PaidCost, Method, presentBuilders, isPowered);
+                    buildProgressMilli, BaseWorkPerTick, PaidCost, Method, presentBuilders, isPowered,
+                    TargetWork, AccumulatedWork);
+            }
+
+            public SiteRecord WithExactTickOutcome(
+                long accumulatedWork, int buildProgressMilli, int presentBuilders, bool isPowered)
+            {
+                return new SiteRecord(
+                    BuildingEntityId, Owner, Center, Footprint,
+                    buildProgressMilli, BaseWorkPerTick, PaidCost, Method, presentBuilders, isPowered,
+                    TargetWork, accumulatedWork);
             }
 
             public ConstructionSiteState ToState()

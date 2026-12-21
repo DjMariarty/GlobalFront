@@ -54,7 +54,12 @@ namespace GlobalFront.Core.Structures
         InvalidEntityId = 1,
         DuplicateSiteEntity = 2,
 
-        /// <summary>Reserved: an out-of-range work rate throws ArgumentOutOfRangeException instead.</summary>
+        /// <summary>
+        /// Legacy mode: an out-of-range base work rate throws
+        /// ArgumentOutOfRangeException. Exact duration mode (audit finding 07,
+        /// <see cref="ConstructionRegistry.TryStartExactConstruction"/>): a zero
+        /// build time is refused with this code — no throw, no partial site.
+        /// </summary>
         InvalidWorkRate = 3,
         MapBounds = 4,
         OverlapsExistingBuilding = 5,
@@ -141,7 +146,12 @@ namespace GlobalFront.Core.Structures
         /// <summary>Construction progress in per-mille, 0..1000. Never decreases.</summary>
         public int BuildProgressMilli { get; }
 
-        /// <summary>Base per-mille gain per tick at multiplier 1000 (blueprint parameter).</summary>
+        /// <summary>
+        /// Base per-mille gain per tick at multiplier 1000 (blueprint parameter).
+        /// 0 for sites started in exact duration mode (audit finding 07,
+        /// <see cref="ConstructionRegistry.TryStartExactConstruction"/>): those
+        /// accumulate integer work against T * 1000 and carry no legacy base rate.
+        /// </summary>
         public int BaseWorkPerTick { get; }
 
         /// <summary>Cost already debited; refunded in full (100%) when the site is cancelled.</summary>

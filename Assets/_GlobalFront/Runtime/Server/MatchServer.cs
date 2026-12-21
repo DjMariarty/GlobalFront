@@ -645,6 +645,34 @@ namespace GlobalFront.Server
             /// when no player faction is China.
             /// </summary>
             public int HordeNeighborCount;
+
+            /// <summary>
+            /// Audit finding 06 (P1), subpackage 1C: a COMPLETED armed Defense
+            /// structure (catalog Category == Defense, Stats.Damage &gt; 0).
+            /// Precomputed at the ready transition (construction completion or
+            /// InitializeMatch), never derived from id/health/kind on the tick.
+            /// Such a structure owns auto-acquire by default and searches only
+            /// within its own weapon range (the 18 000 mm global radius can
+            /// exceed it). Frames and other categories never carry this flag.
+            /// </summary>
+            public bool IsCompletedDefense;
+
+            /// <summary>
+            /// Audit finding 06: <see cref="IsCompletedDefense"/> with a positive
+            /// catalog PowerConsumption — fires only while the owner's ledger
+            /// reports the Defense consumer powered. Zero-consumption defense
+            /// (e.g. 117/317) ignores the blackout entirely.
+            /// </summary>
+            public bool IsPowerGatedDefense;
+
+            /// <summary>
+            /// Audit finding 06: the current attack target came from a manual
+            /// Attack order (not auto-acquire). A valid manual target is kept
+            /// even out of weapon range while powered; an auto-acquired target
+            /// that leaves weapon range is dropped so a reachable enemy can be
+            /// acquired. Reset wherever the target is cleared or re-acquired.
+            /// </summary>
+            public bool HasManualAttackTarget;
         }
 
         /// <summary>
@@ -860,6 +888,14 @@ namespace GlobalFront.Server
                     {
                         _powerLedger.RegisterBuilding(
                             spec.Owner, entity.Value, powerDelta, isComplete: true);
+                    }
+
+                    // Audit finding 06 (P1): a starting defense spawned through
+                    // InitializeMatch is ready from tick 0 — the same readiness
+                    // policy as a construction completion.
+                    if (_units.TryGetValue(entity, out var spawnedRecord))
+                    {
+                        ApplyDefenseReadinessPolicy(spawnedRecord, definition);
                     }
                 }
             }
@@ -1437,6 +1473,11 @@ namespace GlobalFront.Server
                     {
                         building.Combat = new CombatantState(
                             building.Combat.Entity, building.Combat.Owner, definition.Stats);
+
+                        // Audit finding 06 (P1): the ready transition arms a
+                        // completed Defense structure's auto-acquire and marks
+                        // its power dependence from the catalog row.
+                        ApplyDefenseReadinessPolicy(building, definition);
                     }
 
                     // A completed factory frame joins the production registry
@@ -1483,6 +1524,26 @@ namespace GlobalFront.Server
                     _secondaryEconomy.TryRegisterIncomeBuilding(
                         buildingEntityId, building.Combat.Owner, SecondaryIncomeKind.LogisticsHub, out _);
                     break;
+            }
+        }
+
+        /// <summary>
+        /// Audit finding 06 (P1), subpackage 1C: the defense readiness policy,
+        /// applied at the ready transition (construction completion or a
+        /// blueprint-backed InitializeMatch spawn). A completed Defense-category
+        /// structure with positive Damage owns auto-acquire by default and is
+        /// power-gated iff its catalog row consumes power. Classification reads
+        /// the catalog row only — never the entity id, health or legacy kind
+        /// (frames carry an id and positive damage too). Other categories,
+        /// including Superweapon, never gain auto-acquire here.
+        /// </summary>
+        private static void ApplyDefenseReadinessPolicy(UnitRecord record, BlueprintDefinition definition)
+        {
+            if (definition.Category == BlueprintCategory.Defense && definition.Stats.Damage > 0)
+            {
+                record.IsCompletedDefense = true;
+                record.IsPowerGatedDefense = definition.PowerConsumption > 0;
+                record.AutoAcquireEnemies = true;
             }
         }
 
@@ -1893,8 +1954,9 @@ namespace GlobalFront.Server
         /// production-positive convention — a reactor raises NetPower, a
         /// factory lowers it. M2 remediation (P1-06): factory/barracks rows
         /// start as production buildings and register in the production
-        /// registry on completion. M2 remediation (P1-07): the work rate comes
-        /// from the catalog's BuildTimeTicks, not a fixed constant.
+        /// registry on completion. M2 remediation (P1-07), superseded by audit
+        /// finding 07 (subpackage 1C): the build duration is the catalog's raw
+        /// BuildTimeTicks in the registry's exact mode — no 1000/T rounding.
         ///
         /// The secondary-income classes (DropZone, BlackMarket, OilRig,
         /// InternetCenter, LogisticsHub) are capped at four per player
@@ -2153,13 +2215,18 @@ namespace GlobalFront.Server
             }
 
             var buildingEntityValue = _nextEntityValue;
-            var started = TryStartBuilding(
+            // Audit finding 07 (P1), subpackage 1C: the ordinary gameplay Build
+            // path uses the registry's EXACT duration mode — the catalog's raw
+            // BuildTimeTicks, no 1000/T rounding. The shared transaction core
+            // keeps the placement/power/credit/id/builder atomicity intact.
+            var started = TryStartBuildingCore(
                 header.Player,
                 buildingEntityValue,
                 center,
                 footprint,
                 ConstructionMethod.DozerWorker,
-                BuildWorkPerTickFromCatalog(definition.BuildTimeTicks),
+                baseWorkPerTick: 0,
+                exactBuildTimeTicks: definition.BuildTimeTicks,
                 definition.Cost,
                 definition.PowerProduction - definition.PowerConsumption,
                 FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(
@@ -2224,27 +2291,6 @@ namespace GlobalFront.Server
                     break;
                 }
             }
-        }
-
-        /// <summary>
-        /// M2 remediation (P1-07): the per-tick work pace derived from the
-        /// catalog's build time — <see cref="ConstructionRegistry.CompletedMilli"/>
-        /// (1000‰) spread over the blueprint's tick budget, clamped to the
-        /// registry's work ceiling so a catalog can never overshoot completion
-        /// in one tick. A 500-tick blueprint takes 500 builder-present ticks.
-        /// </summary>
-        private static int BuildWorkPerTickFromCatalog(uint buildTimeTicks)
-        {
-            var buildTicks = (int)Math.Min(buildTimeTicks, int.MaxValue);
-            if (buildTicks < 1)
-            {
-                buildTicks = 1;
-            }
-
-            return Math.Clamp(
-                ConstructionRegistry.CompletedMilli / buildTicks,
-                1,
-                ConstructionRegistry.CompletedMilli);
         }
 
         /// <summary>
@@ -2878,6 +2924,39 @@ namespace GlobalFront.Server
             ushort blueprintId,
             out ConstructionStartRejection rejection)
         {
+            return TryStartBuildingCore(
+                player, buildingEntityId, center, footprint, method, baseWorkPerTick,
+                exactBuildTimeTicks: 0, paidCost, powerDelta, isProduction, exitPoint,
+                buildingKind, blueprintId, out rejection);
+        }
+
+        /// <summary>
+        /// Shared frame-creation transaction (audit finding 07, subpackage 1C).
+        /// The public <see cref="TryStartBuilding"/> overloads pass
+        /// <paramref name="exactBuildTimeTicks"/> = 0 and keep the legacy
+        /// explicit-rate semantics for ANY blueprint id; the wire Build path
+        /// (<see cref="ExecuteBuild"/>) passes the catalog's raw BuildTimeTicks
+        /// and <paramref name="baseWorkPerTick"/> = 0, selecting the registry's
+        /// exact duration mode. Mode selection never keys off the blueprint id.
+        /// Every failure path leaves no partial state: the ledger entry is rolled
+        /// back when geometry rejects, and the unit spawn happens last.
+        /// </summary>
+        private bool TryStartBuildingCore(
+            PlayerId player,
+            ulong buildingEntityId,
+            WorldPointMm center,
+            BuildingFootprint footprint,
+            ConstructionMethod method,
+            int baseWorkPerTick,
+            uint exactBuildTimeTicks,
+            int paidCost,
+            int powerDelta,
+            bool isProduction,
+            WorldPointMm? exitPoint,
+            byte buildingKind,
+            ushort blueprintId,
+            out ConstructionStartRejection rejection)
+        {
             if (!player.IsValid)
             {
                 rejection = ConstructionStartRejection.InvalidOwner;
@@ -2905,8 +2984,12 @@ namespace GlobalFront.Server
                 return false;
             }
 
-            if (!_construction.TryStartConstruction(
-                    buildingEntityId, player, center, footprint, method, baseWorkPerTick, paidCost, out rejection))
+            var started = exactBuildTimeTicks > 0
+                ? _construction.TryStartExactConstruction(
+                    buildingEntityId, player, center, footprint, method, exactBuildTimeTicks, paidCost, out rejection)
+                : _construction.TryStartConstruction(
+                    buildingEntityId, player, center, footprint, method, baseWorkPerTick, paidCost, out rejection);
+            if (!started)
             {
                 // Rollback: no orphaned power entry may survive a rejected start.
                 _powerLedger.UnregisterBuilding(player, buildingEntityId);
@@ -3056,6 +3139,7 @@ namespace GlobalFront.Server
             {
                 builder.HasMoveTarget = false;
                 builder.Combat.ClearTarget();
+                builder.HasManualAttackTarget = false;
                 builder.AutoAcquireEnemies = false;
                 return;
             }
@@ -3073,6 +3157,7 @@ namespace GlobalFront.Server
             builder.HasMoveTarget = true;
             builder.MoveTarget = approach;
             builder.Combat.ClearTarget();
+            builder.HasManualAttackTarget = false;
             builder.AutoAcquireEnemies = false;
         }
 
@@ -3617,6 +3702,7 @@ namespace GlobalFront.Server
                 record.HasMoveTarget = true;
                 record.MoveTarget = slot.Destination;
                 record.Combat.ClearTarget();
+                record.HasManualAttackTarget = false;
                 record.AutoAcquireEnemies = false;
             }
         }
@@ -3660,6 +3746,15 @@ namespace GlobalFront.Server
                     continue;
                 }
 
+                // Audit finding 06 (P1): an unfinished construction frame is
+                // inert — it must never receive a manual target or gain
+                // auto-acquire. Skip it here at execution so the remaining
+                // eligible attackers of a mixed order still act.
+                if (_construction.TryGet(record.Combat.Entity.Value, out _))
+                {
+                    continue;
+                }
+
                 // Combat takes the dozer off the pad: release the site so it
                 // freezes and the builder can be ordered to a fresh build.
                 if (_construction.TryGetBuilderActivity(record.Combat.Entity.Value, out _))
@@ -3668,7 +3763,10 @@ namespace GlobalFront.Server
                 }
 
                 record.HasMoveTarget = false;
-                record.Combat.TryAssignTarget(command.Attack.Target);
+                if (record.Combat.TryAssignTarget(command.Attack.Target))
+                {
+                    record.HasManualAttackTarget = true;
+                }
                 record.AutoAcquireEnemies = true;
             }
         }
@@ -3693,6 +3791,7 @@ namespace GlobalFront.Server
 
                 record.HasMoveTarget = false;
                 record.Combat.ClearTarget();
+                record.HasManualAttackTarget = false;
             }
         }
 
@@ -3912,6 +4011,19 @@ namespace GlobalFront.Server
                     !_combatRelation.AreEnemies(unit.Combat.Owner, target.Combat.Owner))
                 {
                     unit.Combat.ClearTarget();
+                    unit.HasManualAttackTarget = false;
+                    continue;
+                }
+
+                // Audit finding 06 (P1): a blacked-out power-dependent defense
+                // drops its target — including a manual Attack issued earlier
+                // this tick (commands execute before this gate). The auto-acquire
+                // capability stays armed for the moment power returns.
+                if (unit.IsPowerGatedDefense &&
+                    !_powerLedger.IsConsumerPowered(unit.Combat.Owner, PowerConsumerKind.Defense))
+                {
+                    unit.Combat.ClearTarget();
+                    unit.HasManualAttackTarget = false;
                 }
             }
         }
@@ -3925,7 +4037,7 @@ namespace GlobalFront.Server
         /// </summary>
         private void AcquireAutomaticTargets()
         {
-            var maxSquared =
+            var globalSquared =
                 (ulong)SimulationConstants.AutoAcquireRangeMm *
                 SimulationConstants.AutoAcquireRangeMm;
 
@@ -3937,6 +4049,30 @@ namespace GlobalFront.Server
                     !unit.AutoAcquireEnemies)
                 {
                     continue;
+                }
+
+                // Audit finding 06 (P1): a power-dependent defense never
+                // auto-acquires while the owner's Defense consumer is unpowered.
+                // The flag stays armed so acquisition resumes when power returns.
+                if (unit.IsPowerGatedDefense &&
+                    !_powerLedger.IsConsumerPowered(unit.Combat.Owner, PowerConsumerKind.Defense))
+                {
+                    continue;
+                }
+
+                // Audit finding 06: a stationary defense searches only within its
+                // own weapon range — the 18 000 mm global radius can exceed it
+                // (e.g. the 100 mm stinger site 317), and an auto-acquired target
+                // it can never reach must not block a reachable enemy. Mobile
+                // units keep the global radius and their pursuit behaviour.
+                var maxSquared = globalSquared;
+                if (unit.IsCompletedDefense && unit.SpeedMmPerTick <= 0)
+                {
+                    var weaponRange = unit.Combat.Stats.RangeMm;
+                    if (weaponRange < SimulationConstants.AutoAcquireRangeMm)
+                    {
+                        maxSquared = (ulong)weaponRange * (ulong)weaponRange;
+                    }
                 }
 
                 var bestDistance = ulong.MaxValue;
@@ -3969,6 +4105,7 @@ namespace GlobalFront.Server
                 if (bestTarget.IsValid)
                 {
                     unit.Combat.TryAssignTarget(bestTarget);
+                    unit.HasManualAttackTarget = false;
                 }
             }
         }
@@ -3985,6 +4122,33 @@ namespace GlobalFront.Server
             for (var index = 0; index < count; index++)
             {
                 var unit = _orderedUnits[index];
+
+                // Audit finding 06 (P1): re-read the power grid IMMEDIATELY
+                // before combat. AdvanceConstruction / AdvanceProduction run
+                // after acquisition and can flip the owner into LowPower inside
+                // this very tick; a defense that went dark must not resolve its
+                // held (manual or auto) target into a shot. The unit stays in the
+                // combatant set — it still takes damage and counts for the outcome.
+                if (unit.IsPowerGatedDefense &&
+                    unit.Combat.HasAttackTarget &&
+                    !_powerLedger.IsConsumerPowered(unit.Combat.Owner, PowerConsumerKind.Defense))
+                {
+                    unit.Combat.ClearTarget();
+                    unit.HasManualAttackTarget = false;
+                }
+                else if (unit.IsCompletedDefense &&
+                    unit.SpeedMmPerTick <= 0 &&
+                    unit.Combat.HasAttackTarget &&
+                    !unit.HasManualAttackTarget &&
+                    _units.TryGetValue(unit.Combat.AttackTarget, out var heldTarget) &&
+                    !CombatMath.IsWithinRange(unit.Position, heldTarget.Position, unit.Combat.Stats.RangeMm))
+                {
+                    // An auto-acquired target that moved out of weapon range must
+                    // not block acquiring a reachable enemy next tick. A valid
+                    // MANUAL target is kept (it may walk back into range).
+                    unit.Combat.ClearTarget();
+                }
+
                 _combatantInputsCache[index] = new CombatantTickInput(
                     unit.Combat,
                     unit.Position,
