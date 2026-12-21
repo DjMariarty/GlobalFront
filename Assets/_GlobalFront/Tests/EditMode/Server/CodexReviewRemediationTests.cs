@@ -78,9 +78,11 @@ namespace GlobalFront.Tests.EditMode.Server
 
         /// <summary>
         /// Destroys the frame through normal combat. ResolveCombat runs last in
-        /// the tick, after AdvanceConstruction, so once this returns the frame
-        /// is dead but still present in the construction registry (the collapse
-        /// cleanup runs on the NEXT tick) — exactly the window the review found.
+        /// the tick; since subpackage 2A (audit finding 04) the unified death
+        /// cleanup runs right after it, so once this returns the frame is dead
+        /// AND its construction site is already cancelled — the corpse stays
+        /// in the roster with zero health, which is what the receipt gate
+        /// below refuses against.
         /// </summary>
         private static void KillFrame(MatchServer server, EntityId frame)
         {
@@ -145,10 +147,13 @@ namespace GlobalFront.Tests.EditMode.Server
             var frame = BuildBarracks(server, builder, 1);
             Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(9_500));
 
-            // Destroy the frame directly; it is dead but still in the registry
-            // (no AdvanceConstruction has run since the death).
+            // Destroy the frame directly. Since subpackage 2A (audit finding
+            // 04) the death tick itself cancels the site: the registry is
+            // already empty while the corpse stays in the roster. The 1B
+            // expectation "Count == 1 until the next tick" is obsolete; the
+            // refusal below now keys on the corpse's zero health alone.
             KillFrame(server, frame);
-            Assert.That(server.Construction.Count, Is.EqualTo(1));
+            Assert.That(server.Construction.Count, Is.EqualTo(0));
 
             Assert.That(
                 server.TryOrderCancel(Header(PlayerOne, 2, server.CurrentTick + 1, GameCommandType.Cancel), frame, -1),
@@ -156,7 +161,8 @@ namespace GlobalFront.Tests.EditMode.Server
                 "a cancel sent after the frame died is refused at receipt");
             Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(9_500), "no refund");
 
-            // The normal cleanup still removes the dead site on the next tick.
+            // The next tick passes over the processed corpse: still no site,
+            // still no refund.
             server.ExecuteTicks(1);
             Assert.That(server.Construction.Count, Is.EqualTo(0));
             Assert.That(server.Economy.GetCredits(PlayerOne), Is.EqualTo(9_500));

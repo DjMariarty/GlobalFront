@@ -1,3 +1,4 @@
+using GlobalFront.Core.Structures;
 using UnityEngine;
 
 namespace GlobalFront.Client.Placement
@@ -95,12 +96,17 @@ namespace GlobalFront.Client.Placement
                 return;
             }
 
-            // One grid cell is 500 mm = 0.5 m; the centre sits half a cell in from
-            // the cell's lower corner, exactly where MatchServer.TryOrderBuild puts
-            // the building the wire cell resolves to.
+            // Audit finding 08 (P1), subpackage 2A: the shared integer
+            // cell→centre mapping (SnapGrid.GridCellToCenterMm) resolves the
+            // exact millimetre centre the server builds at; the view converts
+            // to metres. Size comes from the footprint and the grid step. The
+            // view only displays — the controller owns the validity decision.
+            int stepMm = SnapGrid.DefaultSnapStepMm;
+            var centerMm = SnapGrid.GridCellToCenterPointMm(gridCellX, gridCellZ, stepMm);
             var position = new Vector3(
-                gridCellX * 0.5f + 0.25f, GhostHeightMetres, gridCellZ * 0.5f + 0.25f);
-            var scale = new Vector3(footprintWidthCells * 0.5f, 1f, footprintHeightCells * 0.5f);
+                centerMm.X / 1000f, GhostHeightMetres, centerMm.Z / 1000f);
+            var scale = new Vector3(
+                footprintWidthCells * stepMm / 1000f, 1f, footprintHeightCells * stepMm / 1000f);
             var color = valid ? ValidColor : InvalidColor;
 
             if (!_visible || _quad.localPosition != position)

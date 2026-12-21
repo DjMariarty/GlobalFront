@@ -418,12 +418,6 @@ namespace GlobalFront.Server
         /// </summary>
         private readonly SecondaryEconomyRegistry _secondaryEconomy = new SecondaryEconomyRegistry();
 
-        /// <summary>Scratch for the per-tick liveness sweep; pre-allocated once (zero-GC tick).</summary>
-        private readonly ulong[] _economyEntityScratch = new ulong[
-            SimulationConstants.MaxSupplyDocks +
-            SimulationConstants.MaxSupplyCenters +
-            SimulationConstants.MaxHarvesters];
-
         /// <summary>Scratch for the per-tick harvester position sync; pre-allocated once (zero-GC tick).</summary>
         private readonly HarvesterSyncEntry[] _harvesterSyncScratch =
             new HarvesterSyncEntry[SimulationConstants.MaxHarvesters];
@@ -673,6 +667,16 @@ namespace GlobalFront.Server
             /// acquired. Reset wherever the target is cleared or re-acquired.
             /// </summary>
             public bool HasManualAttackTarget;
+
+            /// <summary>
+            /// Audit finding 04 (P0), subpackage 2A: the idempotent death
+            /// cleanup already released this record's registrations (site,
+            /// production, power, placement, both economies). Set once by the
+            /// unified sweep; later passes skip the corpse in O(1) instead of
+            /// re-walking every registry. Corpses stay in the roster with zero
+            /// health — the flag never removes the record.
+            /// </summary>
+            public bool DeathCleanupDone;
         }
 
         /// <summary>
@@ -868,12 +872,15 @@ namespace GlobalFront.Server
 
                 // N-02: a completed catalog building starts registered — the
                 // footprint blocks construction on top of it and the power
-                // grid counts it from tick 0 (isComplete: true).
+                // grid counts it from tick 0 (isComplete: true). Audit finding
+                // 08 (P1), subpackage 2A: the discriminator is the resolved
+                // row's positive footprint, not the category or the legacy
+                // kind — the starting SupplyCenter (category Supply) occupies
+                // its cells exactly like a Building-category row, at its GIVEN
+                // world position. Zero-footprint mobile rows never register.
                 if (definitionResolved)
                 {
-                    if ((definition.Category == BlueprintCategory.Building ||
-                         spec.UnitKind == UnitKinds.BaseStructure) &&
-                        definition.FootprintWidthCells > 0 &&
+                    if (definition.FootprintWidthCells > 0 &&
                         definition.FootprintHeightCells > 0)
                     {
                         var footprint = new BuildingFootprint(
@@ -1289,6 +1296,14 @@ namespace GlobalFront.Server
         ///      spawn at the exit point and move to their rally point.
         ///   7. Resolve combat via Core.CombatTickResolver.
         ///
+        /// Audit finding 04 (P0), subpackage 2A: the unified death-cleanup
+        /// sweep runs twice — before step 1 (entities already dead at entry
+        /// release their registrations so a deferred Build can take the freed
+        /// cell and no economy phase services the dead) and right after step 7
+        /// (combat deaths release registrations in the death tick itself,
+        /// before TickOnce returns, including on a terminal outcome). The
+        /// relative order of all phases for living units is unchanged.
+        ///
         /// A server without units advances the tick counter but simulates
         /// nothing and must not report a terminal (draw) outcome before the
         /// match is initialized — the server tick lifecycle is independent
@@ -1311,6 +1326,7 @@ namespace GlobalFront.Server
                 return;
             }
 
+            SweepDeadUnits();
             ExecuteScheduledCommands(CurrentTick);
             ClearInvalidAttackTargets();
             AcquireAutomaticTargets();
@@ -1319,6 +1335,80 @@ namespace GlobalFront.Server
             AdvanceConstruction(); // Step 5.3.2
             AdvanceProduction(); // Step 5.3.2: factory queues tick down between construction and combat.
             ResolveCombat(CurrentTick);
+            SweepDeadUnits();
+        }
+
+        /// <summary>
+        /// Audit finding 04 (P0), subpackage 2A: the single idempotent death
+        /// cleanup pass over the existing roster list (no new collections).
+        /// A record whose health reached 0 and whose cleanup has not run yet
+        /// releases every registration it actually holds; processed corpses
+        /// are skipped in O(1) on every later pass. Runs before deferred
+        /// commands at tick entry and right after ResolveCombat, so by the end
+        /// of the death tick no registration of the dead remains — including
+        /// when the outcome turned terminal. Never throws: every registry
+        /// removal is a safe no-op when the id is absent.
+        /// </summary>
+        private void SweepDeadUnits()
+        {
+            for (var index = 0; index < _orderedUnits.Count; index++)
+            {
+                UnitRecord unit = _orderedUnits[index];
+                if (!unit.Combat.IsAlive && !unit.DeathCleanupDone)
+                {
+                    CleanupDeadUnit(unit);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Releases one dead record's registrations, keyed on what it actually
+        /// holds — never on UnitKind, BlueprintId or PowerDelta alone, so
+        /// completed and starting buildings, frames, direct registrations and
+        /// legacy zero-blueprint buildings all clean up. A destroyed building
+        /// refunds nobody: the construction refund and the burned production
+        /// queue refund are computed by the registries but never deposited
+        /// (the live-cancel path in <see cref="TryCancelBuilding"/> keeps its
+        /// single 100% refund). Independent Supply Docks and Oil Derricks are
+        /// world objects without roster records and are never visited; a dock
+        /// or derrick whose id collides with a roster unit is explicitly
+        /// spared (Codex 2A review P1). Harvesters and supply centers are
+        /// registered in their own tables, so the dock guard never blocks
+        /// their cleanup.
+        /// </summary>
+        private void CleanupDeadUnit(UnitRecord unit)
+        {
+            ulong entityId = unit.Combat.Entity.Value;
+
+            // An active frame: capture its builders before TryCancel unassigns
+            // them, stop any still en-route move target, and drop the pending
+            // factory exit. TryCancel also frees the placement record.
+            if (_construction.TryGet(entityId, out _))
+            {
+                int collapsingBuilders = _construction.CopyBuildersForSite(entityId, _builderIdsScratch);
+                if (_construction.TryCancel(entityId, out _))
+                {
+                    StopEnRouteBuilders(entityId, collapsingBuilders);
+                }
+
+                _pendingFactoryExitPoints.Remove(entityId);
+            }
+
+            // A completed factory's queue burns without refund; a record that
+            // never registered is a no-op.
+            _production.UnregisterBuilding(entityId, out _);
+            _powerLedger.UnregisterBuilding(unit.Combat.Owner, entityId);
+            _buildingPlacement.Unregister(entityId);
+            if (!_economy.TryGetDockState(entityId, out _))
+            {
+                _economy.UnregisterEntity(entityId);
+            }
+            if (!_secondaryEconomy.TryGetDerrickState(entityId, out _))
+            {
+                _secondaryEconomy.UnregisterEntity(entityId);
+            }
+
+            unit.DeathCleanupDone = true;
         }
 
         /// <summary>Convenience for tests and batch hosting.</summary>
@@ -1346,28 +1436,28 @@ namespace GlobalFront.Server
 
         /// <summary>
         /// Per-tick construction phase (Step 5.2.4, between movement and
-        /// combat). First collapses the sites of frames destroyed by combat —
-        /// un-placed, builders to Idle, power entry dropped, no refund (Generals
-        /// canon: a destroyed construction refunds nobody). Then projects the
-        /// whole roster into pre-allocated builder inputs and advances every
-        /// active site; completions connect power in the ledger. Bails
-        /// immediately while no site is active, so matches without construction
-        /// pay nothing and see no behavior change.
+        /// combat). Projects the whole roster into pre-allocated builder inputs
+        /// and advances every active site; completions connect power in the
+        /// ledger. Sites of frames destroyed by combat never reach this phase:
+        /// the unified death-cleanup sweep (audit finding 04) cancels them —
+        /// un-placed, builders to Idle, power entry dropped, no refund
+        /// (Generals canon: a destroyed construction refunds nobody) — in the
+        /// death tick itself. Bails immediately while no site is active, so
+        /// matches without construction pay nothing and see no behavior change.
         /// </summary>
         /// <summary>
         /// Per-tick economy phase (Step 5.4.2, RND §1.6): accruals and
         /// harvester steps run before general movement. Order inside the
-        /// phase: dead supply entities are swept first (a corpse must never
-        /// collect income), secondary sources advance next (derricks, income
-        /// buildings, hackers), then the harvester FSM, then registry-owned
-        /// harvester positions are mirrored into the roster so harvester
-        /// movement replicates to clients. Zero-GC: scratch buffers were
-        /// pre-allocated in the constructor.
+        /// phase: secondary sources advance (derricks, income buildings,
+        /// hackers), then the harvester FSM, then registry-owned harvester
+        /// positions are mirrored into the roster so harvester movement
+        /// replicates to clients. Dead supply entities never reach this phase:
+        /// the unified death-cleanup sweep (audit finding 04) already
+        /// unregistered them at tick entry, before any economy accrual.
+        /// Zero-GC: scratch buffers were pre-allocated in the constructor.
         /// </summary>
         private void AdvanceEconomy()
         {
-            SweepDeadEconomyEntities();
-
             _secondaryEconomy.AdvanceTick(_secondaryUnitSource, _economy);
             _economy.AdvanceTick();
 
@@ -1382,51 +1472,8 @@ namespace GlobalFront.Server
             }
         }
 
-        /// <summary>
-        /// Unregisters every supply-economy entity whose roster unit died
-        /// (harvesters, supply centers; docks booked without a roster unit are
-        /// world objects and survive). The sweep copies the id set first, so
-        /// unregistering never invalidates the walk.
-        /// </summary>
-        private void SweepDeadEconomyEntities()
-        {
-            int registeredCount = _economy.CopyEntityIds(_economyEntityScratch);
-            for (var index = 0; index < registeredCount; index++)
-            {
-                ulong entityId = _economyEntityScratch[index];
-                if (_units.TryGetValue(new EntityId(entityId), out var record) && !record.Combat.IsAlive)
-                {
-                    _economy.UnregisterEntity(entityId);
-                }
-            }
-        }
-
         private void AdvanceConstruction()
         {
-            if (_construction.Count == 0)
-            {
-                return;
-            }
-
-            // Backward walk — TryCancel swap-and-pops the site array.
-            for (var index = _construction.Count - 1; index >= 0; index--)
-            {
-                ConstructionSiteState site = _construction.GetAt(index);
-                if (_units.TryGetValue(new EntityId(site.BuildingEntityId), out var frame) &&
-                    !frame.Combat.IsAlive)
-                {
-                    // A collapsing site must not leave its builders driving:
-                    // capture the bindings before TryCancel unassigns them and
-                    // stop any still en-route move target (see TryCancelBuilding).
-                    int collapsingBuilders = _construction.CopyBuildersForSite(
-                        site.BuildingEntityId, _builderIdsScratch);
-                    _construction.TryCancel(site.BuildingEntityId, out _);
-                    StopEnRouteBuilders(site.BuildingEntityId, collapsingBuilders);
-                    _powerLedger.UnregisterBuilding(site.Owner, site.BuildingEntityId);
-                    _pendingFactoryExitPoints.Remove(site.BuildingEntityId);
-                }
-            }
-
             if (_construction.Count == 0)
             {
                 return;
@@ -1557,33 +1604,16 @@ namespace GlobalFront.Server
 
         /// <summary>
         /// Per-tick production phase (Step 5.3.2, between construction and
-        /// combat). First collapses factories destroyed by combat — Generals
-        /// canon: a destroyed building refunds nobody, the queue burns. Then
-        /// advances every factory queue within the free roster budget and spawns
-        /// finished units; units with a rally point immediately receive their
-        /// march order (the direct-record analogue of executing a Move order).
-        /// Bails immediately while no factory is active.
+        /// combat). Advances every factory queue within the free roster budget
+        /// and spawns finished units; units with a rally point immediately
+        /// receive their march order (the direct-record analogue of executing a
+        /// Move order). Destroyed factories never reach this phase: the unified
+        /// death-cleanup sweep (audit finding 04) unregisters them in the death
+        /// tick — Generals canon: a destroyed building refunds nobody, the
+        /// queue burns. Bails immediately while no factory is active.
         /// </summary>
         private void AdvanceProduction()
         {
-            if (_production.Count == 0)
-            {
-                return;
-            }
-
-            // Backward walk — UnregisterBuilding swap-and-pops the factory array.
-            for (var index = _production.Count - 1; index >= 0; index--)
-            {
-                BuildingProductionState factory = _production.GetAt(index);
-                if (_units.TryGetValue(new EntityId(factory.BuildingEntityId), out var building) &&
-                    !building.Combat.IsAlive)
-                {
-                    _production.UnregisterBuilding(factory.BuildingEntityId, out _);
-                    _powerLedger.UnregisterBuilding(factory.Owner, factory.BuildingEntityId);
-                    _buildingPlacement.Unregister(factory.BuildingEntityId);
-                }
-            }
-
             if (_production.Count == 0)
             {
                 return;
@@ -2123,9 +2153,11 @@ namespace GlobalFront.Server
             }
 
             var stepMm = SnapGrid.DefaultSnapStepMm;
-            center = new WorldPointMm(
-                gridCellX * stepMm + stepMm / 2,
-                gridCellZ * stepMm + stepMm / 2);
+            // Audit finding 08 (P1), subpackage 2A: the shared cell→centre
+            // helper resolves the EXACT centre the client ghost draws; the
+            // range gate above already refused invalid cells, so the helper's
+            // overflow guard can never throw on this path.
+            center = SnapGrid.GridCellToCenterPointMm(gridCellX, gridCellZ, stepMm);
             footprint = new BuildingFootprint(
                 definition.FootprintWidthCells * stepMm,
                 definition.FootprintHeightCells * stepMm);
@@ -2219,6 +2251,10 @@ namespace GlobalFront.Server
             // path uses the registry's EXACT duration mode — the catalog's raw
             // BuildTimeTicks, no 1000/T rounding. The shared transaction core
             // keeps the placement/power/credit/id/builder atomicity intact.
+            // Audit finding 08 (P1), subpackage 2A: the geometry gate resolved
+            // the EXACT cell centre — snapCenter:false keeps it verbatim through
+            // the site, the placement record and the unit position, so the
+            // server, the client ghost and replication share one centre.
             var started = TryStartBuildingCore(
                 header.Player,
                 buildingEntityValue,
@@ -2234,6 +2270,7 @@ namespace GlobalFront.Server
                 null,
                 definition.LegacyKind,
                 blueprint.Value,
+                snapCenter: false,
                 out _);
 
             if (!started)
@@ -2653,8 +2690,9 @@ namespace GlobalFront.Server
                 }
 
                 // Codex 1B review (P1): a destroyed frame is not cancellable —
-                // refuse while the corpse still sits in the registry, before the
-                // collapse cleanup runs. No refund for a destroyed building.
+                // refuse on the corpse's zero health (the corpse stays in the
+                // roster; since subpackage 2A the death tick already cancelled
+                // the site). No refund for a destroyed building.
                 if (!frame.Combat.IsAlive)
                 {
                     return MatchCommandRejection.EntityNotAlive;
@@ -2762,8 +2800,9 @@ namespace GlobalFront.Server
             }
 
             // Codex 1B review (P1): a cancel booked while the frame was alive can
-            // execute after combat destroyed it (ResolveCombat runs last, the
-            // collapse cleanup next tick). Refuse the dead frame — no refund.
+            // execute after combat destroyed it (ResolveCombat runs last; since
+            // subpackage 2A the death tick already cancelled the site). Refuse
+            // the dead frame — no refund.
             if (!frame.Combat.IsAlive)
             {
                 return MatchCommandRejection.EntityNotAlive;
@@ -2927,7 +2966,7 @@ namespace GlobalFront.Server
             return TryStartBuildingCore(
                 player, buildingEntityId, center, footprint, method, baseWorkPerTick,
                 exactBuildTimeTicks: 0, paidCost, powerDelta, isProduction, exitPoint,
-                buildingKind, blueprintId, out rejection);
+                buildingKind, blueprintId, snapCenter: true, out rejection);
         }
 
         /// <summary>
@@ -2940,6 +2979,12 @@ namespace GlobalFront.Server
         /// exact duration mode. Mode selection never keys off the blueprint id.
         /// Every failure path leaves no partial state: the ledger entry is rolled
         /// back when geometry rejects, and the unit spawn happens last.
+        /// <paramref name="snapCenter"/> is the explicit coordinate contract
+        /// (audit finding 08, subpackage 2A), independent of the duration mode:
+        /// true snaps arbitrary world coordinates (legacy callers); false keeps
+        /// the caller-resolved exact grid-cell centre verbatim through the
+        /// registry, the placement record and the spawned unit position (the
+        /// wire Build path).
         /// </summary>
         private bool TryStartBuildingCore(
             PlayerId player,
@@ -2955,6 +3000,7 @@ namespace GlobalFront.Server
             WorldPointMm? exitPoint,
             byte buildingKind,
             ushort blueprintId,
+            bool snapCenter,
             out ConstructionStartRejection rejection)
         {
             if (!player.IsValid)
@@ -2986,9 +3032,11 @@ namespace GlobalFront.Server
 
             var started = exactBuildTimeTicks > 0
                 ? _construction.TryStartExactConstruction(
-                    buildingEntityId, player, center, footprint, method, exactBuildTimeTicks, paidCost, out rejection)
+                    buildingEntityId, player, center, footprint, method, exactBuildTimeTicks, paidCost,
+                    out rejection, snapCenter)
                 : _construction.TryStartConstruction(
-                    buildingEntityId, player, center, footprint, method, baseWorkPerTick, paidCost, out rejection);
+                    buildingEntityId, player, center, footprint, method, baseWorkPerTick, paidCost,
+                    out rejection, snapCenter);
             if (!started)
             {
                 // Rollback: no orphaned power entry may survive a rejected start.
@@ -3008,7 +3056,7 @@ namespace GlobalFront.Server
                 new EntityId(buildingEntityId),
                 player,
                 FrameStats,
-                SnapGrid.SnapPosition(center),
+                snapCenter ? SnapGrid.SnapPosition(center) : center,
                 0,
                 false,
                 buildingKind,
@@ -3041,8 +3089,9 @@ namespace GlobalFront.Server
             }
 
             // Codex 1B review (P1): defense in depth — a destroyed frame never
-            // refunds. The collapse cleanup (AdvanceConstruction) removes dead
-            // sites through the registry directly, without this refund path.
+            // refunds. The unified death-cleanup sweep (audit finding 04,
+            // subpackage 2A) removes dead sites through the registry directly,
+            // without this refund path.
             if (!frame.Combat.IsAlive)
             {
                 return false;

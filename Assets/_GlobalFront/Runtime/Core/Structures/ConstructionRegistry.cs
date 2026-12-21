@@ -128,6 +128,10 @@ namespace GlobalFront.Core.Structures
         /// placement registry (the frame blocks its footprint from tick 0) and
         /// stores the site at 0‰. Capacity is checked before the placement call so
         /// a rejected start never leaves an orphaned placement record.
+        /// <paramref name="snapCenter"/> = false (audit finding 08, subpackage
+        /// 2A) is the explicit coordinate contract for callers that already
+        /// resolved the EXACT final centre (the wire Build path's grid-cell
+        /// centre): the registry registers it verbatim, with no second snap.
         /// </summary>
         public bool TryStartConstruction(
             ulong buildingEntityId,
@@ -137,7 +141,8 @@ namespace GlobalFront.Core.Structures
             ConstructionMethod method,
             int baseWorkPerTick,
             int paidCost,
-            out ConstructionStartRejection rejection)
+            out ConstructionStartRejection rejection,
+            bool snapCenter = true)
         {
             if (baseWorkPerTick <= 0 || baseWorkPerTick > MaxWorkPerTick)
             {
@@ -148,7 +153,7 @@ namespace GlobalFront.Core.Structures
 
             return TryStartCore(
                 buildingEntityId, owner, center, footprint, method,
-                baseWorkPerTick, targetWork: 0, paidCost, out rejection);
+                baseWorkPerTick, targetWork: 0, paidCost, snapCenter, out rejection);
         }
 
         /// <summary>
@@ -163,6 +168,8 @@ namespace GlobalFront.Core.Structures
         /// <c>min(1000, accumulatedWork * 1000 / targetWork)</c> and never feeds
         /// the next step. A zero duration is refused (no division by zero, no
         /// partial site); the legacy explicit-rate contract above is untouched.
+        /// <paramref name="snapCenter"/> carries the same explicit coordinate
+        /// contract as <see cref="TryStartConstruction"/> (audit finding 08).
         /// </summary>
         public bool TryStartExactConstruction(
             ulong buildingEntityId,
@@ -172,7 +179,8 @@ namespace GlobalFront.Core.Structures
             ConstructionMethod method,
             uint buildTimeTicks,
             int paidCost,
-            out ConstructionStartRejection rejection)
+            out ConstructionStartRejection rejection,
+            bool snapCenter = true)
         {
             if (buildTimeTicks == 0)
             {
@@ -182,7 +190,7 @@ namespace GlobalFront.Core.Structures
 
             return TryStartCore(
                 buildingEntityId, owner, center, footprint, method,
-                baseWorkPerTick: 0, targetWork: (long)buildTimeTicks * 1000L, paidCost, out rejection);
+                baseWorkPerTick: 0, targetWork: (long)buildTimeTicks * 1000L, paidCost, snapCenter, out rejection);
         }
 
         /// <summary>
@@ -190,7 +198,11 @@ namespace GlobalFront.Core.Structures
         /// 07): every gate runs before the first mutation, the placement record
         /// is written before the site row, and a rejected start leaves no
         /// orphaned placement. <paramref name="targetWork"/> &gt; 0 selects the
-        /// exact mode; 0 keeps the legacy base-rate mode.
+        /// exact mode; 0 keeps the legacy base-rate mode. The coordinate
+        /// contract is independent of the duration mode (audit finding 08):
+        /// <paramref name="snapCenter"/> = true snaps arbitrary world
+        /// coordinates onto the lattice (legacy callers); false registers the
+        /// caller-resolved exact centre verbatim (the wire Build path).
         /// </summary>
         private bool TryStartCore(
             ulong buildingEntityId,
@@ -201,6 +213,7 @@ namespace GlobalFront.Core.Structures
             int baseWorkPerTick,
             long targetWork,
             int paidCost,
+            bool snapCenter,
             out ConstructionStartRejection rejection)
         {
             if (paidCost < 0)
@@ -232,7 +245,7 @@ namespace GlobalFront.Core.Structures
                 return false;
             }
 
-            WorldPointMm snappedCenter = SnapGrid.SnapPosition(center);
+            WorldPointMm snappedCenter = snapCenter ? SnapGrid.SnapPosition(center) : center;
             _placementRegistry.TryRegister(buildingEntityId, snappedCenter, footprint, out PlacementRejection placementRejection);
             switch (placementRejection)
             {

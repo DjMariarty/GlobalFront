@@ -5,6 +5,7 @@ using GlobalFront.Client.UI;
 using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
+using GlobalFront.Core.Simulation;
 using GlobalFront.Core.Structures;
 using UnityEngine;
 using EntityId = GlobalFront.Core.Model.EntityId;
@@ -281,19 +282,39 @@ namespace GlobalFront.Client.Placement
         /// <summary>
         /// The geometry half of validity: footprint AABB inside the map extent, then
         /// AABB overlap against every replicated structure. Structures are found the
-        /// way the server registers them — any living <see cref="UnitKinds.BaseStructure"/>
-        /// whose blueprint carries a positive footprint — so in-progress frames block
-        /// their cells exactly as <c>ConstructionRegistry</c> does. Edge-touching is
-        /// legal, the same strict-overlap predicate the placement registry keeps.
+        /// way the server registers them (audit finding 08, subpackage 2A): ANY
+        /// living record whose resolved blueprint carries a positive footprint —
+        /// frames and every economy kind (SupplyCenter, DropZone, BlackMarket,
+        /// OilRig, LogisticsHub, InternetCenter), not only
+        /// <see cref="UnitKinds.BaseStructure"/> — so in-progress frames block
+        /// their cells exactly as <c>ConstructionRegistry</c> does. Records with
+        /// Health &lt;= 0 (the normal death replication) and free table slots
+        /// (<see cref="ClientUnitState.IsLive"/> is entity validity, not health)
+        /// never block; zero footprints and unknown blueprints are skipped.
+        /// Edge-touching is legal, the same strict-overlap predicate the
+        /// placement registry keeps. The cell centre comes from the shared
+        /// <see cref="SnapGrid.GridCellToCenterMm"/> helper — one mapping for
+        /// the server gate, this controller and the ghost.
         /// </summary>
         private bool EvaluateGeometry(int cellX, int cellZ, out PlacementRejection rejection)
         {
             rejection = PlacementRejection.None;
 
             var stepMm = SnapGrid.DefaultSnapStepMm;
-            var center = new WorldPointMm(
-                cellX * stepMm + stepMm / 2,
-                cellZ * stepMm + stepMm / 2);
+
+            // The same range gate the server applies before any multiplication
+            // (M2 remediation P1-10): a hostile cell refuses before the helper.
+            const int maxGridCellCoordinate =
+                (SimulationConstants.MaxWorldCoordinateMm - SnapGrid.DefaultSnapStepMm / 2) /
+                SnapGrid.DefaultSnapStepMm;
+            if (cellX > maxGridCellCoordinate || cellX < -maxGridCellCoordinate ||
+                cellZ > maxGridCellCoordinate || cellZ < -maxGridCellCoordinate)
+            {
+                rejection = PlacementRejection.OutOfBounds;
+                return false;
+            }
+
+            var center = SnapGrid.GridCellToCenterPointMm(cellX, cellZ, stepMm);
             var footprint = new BuildingFootprint(
                 _activeDefinition.FootprintWidthCells * stepMm,
                 _activeDefinition.FootprintHeightCells * stepMm);
@@ -312,7 +333,7 @@ namespace GlobalFront.Client.Placement
             for (var index = 0; index < liveCount; index++)
             {
                 ref readonly var unit = ref _scanBuffer[index];
-                if (unit.UnitKind != UnitKinds.BaseStructure)
+                if (!unit.IsLive || unit.Health <= 0)
                 {
                     continue;
                 }

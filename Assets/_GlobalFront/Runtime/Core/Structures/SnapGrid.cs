@@ -60,6 +60,43 @@ namespace GlobalFront.Core.Structures
         }
 
         /// <summary>
+        /// Audit finding 08 (P1), subpackage 2A: the EXACT centre of one grid
+        /// cell on one axis, in millimetres — <c>cell * stepMm + stepMm / 2</c>.
+        /// This is the mapping the wire Build gate resolves a cell to and the
+        /// client ghost draws; it never re-snaps an already-resolved centre.
+        /// The <c>long</c> intermediate keeps the product exact; a result that
+        /// cannot fit <see cref="int"/> throws — network callers range-check
+        /// the cell BEFORE calling (MatchServer.ValidateBuildGeometry keeps its
+        /// MaxGridCellCoordinate refusal ahead of any multiplication).
+        /// </summary>
+        public static int GridCellToCenterMm(int cell, int stepMm = DefaultSnapStepMm)
+        {
+            if (stepMm <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(stepMm), stepMm, "Snap step must be strictly positive.");
+            }
+
+            long center = (long)cell * stepMm + stepMm / 2;
+            if (center < int.MinValue || center > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(cell), cell, "The cell centre does not fit a 32-bit millimetre coordinate.");
+            }
+
+            return (int)center;
+        }
+
+        /// <summary>
+        /// Audit finding 08: the exact centre of cell (cellX, cellZ) on both
+        /// axes — the single shared mapping for the server geometry gate, the
+        /// client placement controller and the ghost view.
+        /// </summary>
+        public static WorldPointMm GridCellToCenterPointMm(int cellX, int cellZ, int stepMm = DefaultSnapStepMm)
+        {
+            return new WorldPointMm(GridCellToCenterMm(cellX, stepMm), GridCellToCenterMm(cellZ, stepMm));
+        }
+
+        /// <summary>
         /// True when both axes of <paramref name="point"/> sit inside the map
         /// extent. Pure integer bounds test — added in Step 5.3.1 for rally
         /// points; default extent is the OD-27 competitive map.
