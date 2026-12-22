@@ -357,10 +357,46 @@ namespace GlobalFront.Client.Replication
                 return ClientReplicationOutcome.IncompleteMultipart;
             }
 
+            var removes = removeSink.Slice(0, header.RemoveCount);
+            var applyRemovesFirst = false;
             if (!_world.HasCapacityFor(header.AddCount))
             {
-                CapacityRejectCount++;
-                return Fail(nowMs, ClientReplicationOutcome.CapacityExceeded, partiallyApplied: false);
+                // A delta can carry both ADD and REMOVE when a full table
+                // swaps entities in the same interval. Count the removals that
+                // actually free slots before rejecting as a configuration
+                // error; when they are needed, apply them before the ADDs.
+                var removable = 0;
+                for (var index = 0; index < removes.Length; index++)
+                {
+                    if (_world.TryGet(removes[index].Entity, out _))
+                    {
+                        removable++;
+                    }
+                }
+
+                if (header.AddCount > _world.FreeCapacity + removable)
+                {
+                    CapacityRejectCount++;
+                    return Fail(nowMs, ClientReplicationOutcome.CapacityExceeded, partiallyApplied: false);
+                }
+
+                applyRemovesFirst = true;
+            }
+
+            if (applyRemovesFirst)
+            {
+                for (var index = 0; index < removes.Length; index++)
+                {
+                    var result = _world.ApplyRemove(in removes[index]);
+                    if (result == ClientWorldApplyResult.Ok)
+                    {
+                        AppliedRemoveCount++;
+                    }
+                    else if (result != ClientWorldApplyResult.UnknownEntity)
+                    {
+                        return Fail(nowMs, OutcomeOf(result), partiallyApplied: true);
+                    }
+                }
             }
 
             var adds = addSink.Slice(0, header.AddCount);
@@ -389,18 +425,20 @@ namespace GlobalFront.Client.Replication
                 AppliedUpdateCount++;
             }
 
-            var removes = removeSink.Slice(0, header.RemoveCount);
-            for (var index = 0; index < removes.Length; index++)
+            if (!applyRemovesFirst)
             {
-                var result = _world.ApplyRemove(in removes[index]);
-                if (result == ClientWorldApplyResult.Ok)
+                for (var index = 0; index < removes.Length; index++)
                 {
-                    AppliedRemoveCount++;
-                }
-                else if (result != ClientWorldApplyResult.UnknownEntity)
-                {
-                    // An echoed tombstone is a documented no-op; anything else is not.
-                    return Fail(nowMs, OutcomeOf(result), partiallyApplied: true);
+                    var result = _world.ApplyRemove(in removes[index]);
+                    if (result == ClientWorldApplyResult.Ok)
+                    {
+                        AppliedRemoveCount++;
+                    }
+                    else if (result != ClientWorldApplyResult.UnknownEntity)
+                    {
+                        // An echoed tombstone is a documented no-op; anything else is not.
+                        return Fail(nowMs, OutcomeOf(result), partiallyApplied: true);
+                    }
                 }
             }
 

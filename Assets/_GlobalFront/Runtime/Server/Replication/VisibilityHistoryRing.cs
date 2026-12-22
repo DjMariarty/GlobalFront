@@ -32,7 +32,16 @@ namespace GlobalFront.Server.Replication
         /// <summary>Masks stored per tick, one per valid <see cref="PlayerId"/>.</summary>
         public const int PlayerMaskCapacity = SimulationConstants.MaxPlayers;
 
+        /// <summary>
+        /// Slot-owner entries stored per tick, one per dense mask slot. Shared
+        /// by every player on that tick; 120 x 1024 x 8 B = 960 KiB, allocated
+        /// once and independent of the highest entity id used by the match.
+        /// </summary>
+        public const int SlotOwnerCapacity = SimulationConstants.MaxUnitsPerMatch;
+
         private readonly BitMask1024[] _masks = new BitMask1024[Capacity * PlayerMaskCapacity];
+        private readonly ulong[] _slotOwners = new ulong[Capacity * SlotOwnerCapacity];
+        private readonly int[] _slotCounts = new int[Capacity];
         private readonly ulong[] _ticks = new ulong[Capacity];
 
         private int _head;
@@ -71,6 +80,46 @@ namespace GlobalFront.Server.Replication
         /// </summary>
         public void RecordTick(ulong tick, ReadOnlySpan<BitMask1024> playerMasks)
         {
+            RecordTickCore(tick, playerMasks, ReadOnlySpan<EntityId>.Empty, 0);
+        }
+
+        /// <summary>
+        /// Stores one tick's masks together with the slot-owner table that maps
+        /// dense mask bits 0..<paramref name="slotCount"/>-1 back to real
+        /// entity ids. <paramref name="slotOwners"/> must be strictly ascending
+        /// by entity id (the visibility source receives the live units in that
+        /// order), so lookups can use a bounded binary search. Masks and owners
+        /// are recorded or ignored as one atomic history entry.
+        /// </summary>
+        public void RecordTick(
+            ulong tick,
+            ReadOnlySpan<BitMask1024> playerMasks,
+            ReadOnlySpan<EntityId> slotOwners,
+            int slotCount)
+        {
+            if (slotCount < 0 || slotCount > SlotOwnerCapacity)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(slotCount), slotCount,
+                    "Slot owner count must fit the 1024-slot visibility mask.");
+            }
+
+            if (slotOwners.Length < slotCount)
+            {
+                throw new ArgumentException(
+                    "Slot owners must provide an entry for every active slot.",
+                    nameof(slotOwners));
+            }
+
+            RecordTickCore(tick, playerMasks, slotOwners, slotCount);
+        }
+
+        private void RecordTickCore(
+            ulong tick,
+            ReadOnlySpan<BitMask1024> playerMasks,
+            ReadOnlySpan<EntityId> slotOwners,
+            int slotCount)
+        {
             if (playerMasks.Length < PlayerMaskCapacity + 1)
             {
                 throw new ArgumentException(
@@ -98,6 +147,19 @@ namespace GlobalFront.Server.Replication
                 _masks[maskBase + playerValue - 1] = playerMasks[playerValue];
             }
 
+            var ownerBase = slot * SlotOwnerCapacity;
+            var previousOwnerCount = _slotCounts[slot];
+            if (previousOwnerCount > 0)
+            {
+                Array.Clear(_slotOwners, ownerBase, previousOwnerCount);
+            }
+
+            for (var index = 0; index < slotCount; index++)
+            {
+                _slotOwners[ownerBase + index] = slotOwners[index].Value;
+            }
+
+            _slotCounts[slot] = slotCount;
             _ticks[slot] = tick;
             _count++;
             _newestTick = tick;
@@ -121,6 +183,100 @@ namespace GlobalFront.Server.Replication
             return true;
         }
 
+        /// <summary>
+        /// Exact-tick visibility of one real entity id for one player: finds
+        /// the entity's dense slot in that tick's sorted owner table and reads
+        /// the corresponding mask bit. Missing history, an entity not present
+        /// on that tick (unborn or already dead), and absent slot ownership
+        /// all return false.
+        /// </summary>
+        public bool IsVisible(ulong tick, PlayerId player, EntityId entity)
+        {
+            var entityValue = entity.Value;
+            if (entityValue == 0 || !player.IsValid ||
+                !TryFindLogicalIndex(tick, out var logicalIndex))
+            {
+                return false;
+            }
+
+            var physical = PhysicalIndex(logicalIndex);
+            var ownerCount = _slotCounts[physical];
+            var ownerIndex = FindSlotOwner(physical * SlotOwnerCapacity, ownerCount, entityValue);
+            if (ownerIndex < 0)
+            {
+                return false;
+            }
+
+            var mask = _masks[(physical * PlayerMaskCapacity) + player.Value - 1];
+            return mask.IsSet(ownerIndex);
+        }
+
+        /// <summary>
+        /// Copies the visible entity ids of one player at one exact tick in
+        /// strictly ascending order. Returns false when the tick/player is not
+        /// available or the destination cannot hold the result (callers treat
+        /// that as a re-base, never as an empty visible set).
+        /// </summary>
+        public bool TryCopyVisibleEntities(
+            ulong tick,
+            PlayerId player,
+            Span<EntityId> destination,
+            out int count)
+        {
+            count = 0;
+            if (!player.IsValid || !TryFindLogicalIndex(tick, out var logicalIndex))
+            {
+                return false;
+            }
+
+            var physical = PhysicalIndex(logicalIndex);
+            var ownerCount = _slotCounts[physical];
+            var ownerBase = physical * SlotOwnerCapacity;
+            var mask = _masks[(physical * PlayerMaskCapacity) + player.Value - 1];
+            for (var slot = 0; slot < ownerCount; slot++)
+            {
+                if (!mask.IsSet(slot))
+                {
+                    continue;
+                }
+
+                if (count >= destination.Length)
+                {
+                    return false;
+                }
+
+                destination[count++] = new EntityId(_slotOwners[ownerBase + slot]);
+            }
+
+            return true;
+        }
+
+        private int FindSlotOwner(int ownerBase, int ownerCount, ulong entityValue)
+        {
+            var low = 0;
+            var high = ownerCount - 1;
+            while (low <= high)
+            {
+                var middle = low + ((high - low) >> 1);
+                var owner = _slotOwners[ownerBase + middle];
+                if (owner == entityValue)
+                {
+                    return middle;
+                }
+
+                if (owner < entityValue)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
+
+            return -1;
+        }
+
         public bool ContainsTick(ulong tick) => TryFindLogicalIndex(tick, out _);
 
         /// <summary>
@@ -133,6 +289,9 @@ namespace GlobalFront.Server.Replication
             {
                 _masks[index].ClearAll();
             }
+
+            Array.Clear(_slotOwners, 0, _slotOwners.Length);
+            Array.Clear(_slotCounts, 0, _slotCounts.Length);
 
             for (var index = 0; index < Capacity; index++)
             {

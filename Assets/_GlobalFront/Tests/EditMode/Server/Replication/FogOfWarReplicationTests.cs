@@ -418,36 +418,53 @@ namespace GlobalFront.Tests.EditMode.Server.Replication
         [Test]
         public void EntitiesOutsideMaskRange_AreIgnoredWithoutThrowing()
         {
+            // Subpackage 2B-2 baseline migration: ids above 1024 are valid
+            // entity ids, not unaddressable units. Dense mask slots are mapped
+            // back to the real ids through the per-tick slot owner table, so
+            // 1025 and 2048 must be delivered and updated like any other id.
             var harness = new Harness();
             var own = new EntityId(1);
             var nearEnemy = new EntityId(2);
-            var outOfRange1 = new EntityId(1025);
-            var outOfRange2 = new EntityId(2048);
+            var highId1 = new EntityId(1025);
+            var highId2 = new EntityId(2048);
             harness.Source.Spawn(own, Player1, 0, 0);
             harness.Source.Spawn(nearEnemy, Player2, 5_000, 0);
-            harness.Source.Spawn(outOfRange1, Player1, 10_000, 0);
-            harness.Source.Spawn(outOfRange2, Player1, 15_000, 0);
+            harness.Source.Spawn(highId1, Player1, 10_000, 0);
+            harness.Source.Spawn(highId2, Player1, 15_000, 0);
 
             var client = harness.AddClient(Player1);
 
-            Assert.That(harness.Filter.IgnoredUnitCount, Is.EqualTo(2),
-                "both unaddressable entities must be counted, not thrown on");
-            Assert.That(client.LastKeyframe.Length, Is.EqualTo(2));
-            Assert.That(harness.Filter.IsVisible(0, Player1, new EntityId(2000)), Is.False);
+            Assert.That(harness.Filter.IgnoredUnitCount, Is.Zero,
+                "valid high ids must not be counted as ignored");
+            Assert.That(client.LastKeyframe.Length, Is.EqualTo(4));
+            Assert.That(
+                Ids(client.LastKeyframe),
+                Is.EqualTo(new ulong[] { 1, 2, 1025, 2048 }),
+                "the keyframe carries the exact real ids in ascending order");
+            Assert.That(harness.Filter.IsVisible(0, Player1, highId1), Is.True);
+            Assert.That(harness.Filter.IsVisible(0, Player1, highId2), Is.True);
+            Assert.That(harness.Filter.IsVisible(0, Player1, new EntityId(2000)), Is.False,
+                "a missing high id stays invisible");
+            Assert.That(client.Receiver.World.Contains(highId1), Is.True);
+            Assert.That(client.Receiver.World.Contains(highId2), Is.True);
 
-            harness.Source.Move(outOfRange1, 20_000, 0);
-            harness.Source.Move(outOfRange2, 25_000, 0);
+            harness.Source.Move(highId1, 20_000, 0);
+            harness.Source.Move(highId2, 25_000, 0);
             harness.Step();
 
-            foreach (var delta in client.Deltas)
-            {
-                Assert.That(delta.Adds.All(record => record.Entity.Value <= BitMask1024.BitCount), Is.True);
-                Assert.That(delta.Updates.All(record => record.Entity.Value <= BitMask1024.BitCount), Is.True);
-                Assert.That(delta.Removes.All(record => record.Entity.Value <= BitMask1024.BitCount), Is.True);
-            }
-
-            Assert.That(harness.Filter.IgnoredUnitCount, Is.EqualTo(4),
-                "every tick re-counts the unaddressable entities");
+            var delta = client.Deltas[client.Deltas.Count - 1];
+            Assert.That(
+                delta.Updates.Select(record => record.Entity.Value).ToArray(),
+                Is.EqualTo(new ulong[] { 1025, 2048 }),
+                "high ids arrive as real-id UPDATE records in ascending order");
+            Assert.That(delta.Adds.Length, Is.Zero);
+            Assert.That(delta.Removes.Length, Is.Zero);
+            Assert.That(client.Receiver.TryGetUnit(highId1, out var state1), Is.True);
+            Assert.That(state1.Position, Is.EqualTo(new WorldPointMm(20_000, 0)));
+            Assert.That(client.Receiver.TryGetUnit(highId2, out var state2), Is.True);
+            Assert.That(state2.Position, Is.EqualTo(new WorldPointMm(25_000, 0)));
+            Assert.That(harness.Filter.IgnoredUnitCount, Is.Zero,
+                "the ignored counter stays zero on every later tick");
         }
 
         [Test]

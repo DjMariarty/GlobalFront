@@ -268,6 +268,11 @@ namespace GlobalFront.Server.Replication
         private readonly IServerSnapshotSource _source;
         private readonly IReplicationTransport _transport;
         private readonly IReplicationFilter _filter;
+        private readonly IVisibilityEntitySetFilter _entityFilter;
+        private readonly EntityId[] _visibleBase =
+            new EntityId[VisibilityHistoryRing.SlotOwnerCapacity];
+        private readonly EntityId[] _visibleCurrent =
+            new EntityId[VisibilityHistoryRing.SlotOwnerCapacity];
         private readonly ServerReplicationEmitterConfig _config;
         private readonly ServerSnapshotDiffEngine _engine;
         private readonly ReplicationHistoryRing _ring;
@@ -291,6 +296,7 @@ namespace GlobalFront.Server.Replication
         private long _emittedSliceCount;
         private long _deltaResumeServedCount;
         private long _keyframeFallbackCount;
+        private long _keyframeRestartSuppressedCount;
         private long _ackCount;
         private long _requestCount;
         private long _malformedFeedbackCount;
@@ -378,6 +384,7 @@ namespace GlobalFront.Server.Replication
             _source = source ?? throw new ArgumentNullException(nameof(source));
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
             _filter = filter;
+            _entityFilter = filter as IVisibilityEntitySetFilter;
             _config = config;
 
             _engine = new ServerSnapshotDiffEngine(
@@ -447,6 +454,7 @@ namespace GlobalFront.Server.Replication
         public long EmittedSliceCount => _emittedSliceCount;
         public long DeltaResumeServedCount => _deltaResumeServedCount;
         public long KeyframeFallbackCount => _keyframeFallbackCount;
+        public long KeyframeRestartSuppressedCount => _keyframeRestartSuppressedCount;
         public long AckCount => _ackCount;
         public long RequestCount => _requestCount;
         public long MalformedFeedbackCount => _malformedFeedbackCount;
@@ -628,15 +636,13 @@ namespace GlobalFront.Server.Replication
             {
                 if (!TryBuildFilteredDelta(client, baseTick, tick, out merged))
                 {
-                    _keyframeFallbackCount++;
-                    QueueKeyframe(client);
+                    TryQueueFallbackKeyframe(client, tick);
                     return;
                 }
             }
             else if (!_ring.TryMergeRange(baseTick, tick, _builder))
             {
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, tick);
                 return;
             }
             else
@@ -676,8 +682,7 @@ namespace GlobalFront.Server.Replication
                 // An establishing delta beyond the payload bound means the
                 // client drifted too far for one packet: re-baseline instead
                 // of splitting (multipart deltas are reserved, not used).
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, tick);
                 return;
             }
 
@@ -717,8 +722,7 @@ namespace GlobalFront.Server.Replication
                 out var written);
             if (encodeResult != DeltaCodecResult.Ok)
             {
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, tick);
                 return;
             }
 
@@ -761,6 +765,11 @@ namespace GlobalFront.Server.Replication
             ulong tick,
             out ReplicationChangeSet changeSet)
         {
+            if (_entityFilter != null)
+            {
+                return TryBuildEntityFilteredDelta(client, baseTick, tick, out changeSet);
+            }
+
             changeSet = ReplicationChangeSet.Empty;
 
             if (!_filter.TryGetVisibilityMask(baseTick, client.Player, out var baseMask) ||
@@ -876,6 +885,167 @@ namespace GlobalFront.Server.Replication
         }
 
         /// <summary>
+        /// Entity-id based establishing delta for a real visibility filter:
+        /// the base and target tick visible sets are enumerated as sorted real
+        /// entity ids and matched by id, never by mask bit number (slots are
+        /// reassigned every tick). ADD/UPDATE/REMOVE sections stay strictly
+        /// ascending by id and disjoint; a slot change for an entity visible at
+        /// both endpoints still yields an UPDATE when the entity changed.
+        /// </summary>
+        private bool TryBuildEntityFilteredDelta(
+            ClientState client,
+            ulong baseTick,
+            ulong tick,
+            out ReplicationChangeSet changeSet)
+        {
+            changeSet = ReplicationChangeSet.Empty;
+
+            if (_entityFilter == null ||
+                !_entityFilter.TryCopyVisibleEntities(
+                    baseTick, client.Player, _visibleBase, out var baseCount) ||
+                !_entityFilter.TryCopyVisibleEntities(
+                    tick, client.Player, _visibleCurrent, out var currentCount))
+            {
+                return false;
+            }
+
+            if (!_ring.TryMergeRange(baseTick, tick, _builder))
+            {
+                return false;
+            }
+
+            var merged = _builder.ChangeSet;
+            var buffer = _engine.Buffer;
+            var capture = _captures[_captureIndex];
+            var captureCount = _captureCounts[_captureIndex];
+            var adds = buffer.Adds;
+            var updates = buffer.Updates;
+            var removes = buffer.Removes;
+            var addCount = 0;
+            var updateCount = 0;
+            var removeCount = 0;
+
+            var mergedAdds = merged.Adds;
+            var mergedUpdates = merged.Updates;
+            var mergedRemoves = merged.Removes;
+            var mergedAddCursor = 0;
+            var mergedUpdateCursor = 0;
+            var mergedRemoveCursor = 0;
+
+            var baseCursor = 0;
+            var captureCursor = 0;
+
+            for (var currentIndex = 0; currentIndex < currentCount; currentIndex++)
+            {
+                var entity = _visibleCurrent[currentIndex];
+                var entityValue = entity.Value;
+
+                while (captureCursor < captureCount &&
+                       capture[captureCursor].Entity.Value < entityValue)
+                {
+                    captureCursor++;
+                }
+
+                if (captureCursor >= captureCount ||
+                    capture[captureCursor].Entity.Value != entityValue)
+                {
+                    // A visible id missing from the target capture means the
+                    // histories disagree; only a keyframe is trusted.
+                    return false;
+                }
+
+                while (baseCursor < baseCount && _visibleBase[baseCursor].Value < entityValue)
+                {
+                    baseCursor++;
+                }
+
+                var visibleAtBase = baseCursor < baseCount &&
+                                    _visibleBase[baseCursor].Value == entityValue;
+
+                while (mergedAddCursor < mergedAdds.Length &&
+                       mergedAdds[mergedAddCursor].Entity.Value < entityValue)
+                {
+                    mergedAddCursor++;
+                }
+
+                if (!visibleAtBase)
+                {
+                    if (addCount >= adds.Length)
+                    {
+                        return false;
+                    }
+
+                    adds[addCount++] = ServerSnapshotDiffEngine.ToAddRecord(in capture[captureCursor]);
+                    continue;
+                }
+
+                if (mergedAddCursor < mergedAdds.Length &&
+                    mergedAdds[mergedAddCursor].Entity.Value == entityValue)
+                {
+                    return false;
+                }
+
+                while (mergedUpdateCursor < mergedUpdates.Length &&
+                       mergedUpdates[mergedUpdateCursor].Entity.Value < entityValue)
+                {
+                    mergedUpdateCursor++;
+                }
+
+                while (mergedRemoveCursor < mergedRemoves.Length &&
+                       mergedRemoves[mergedRemoveCursor].Entity.Value < entityValue)
+                {
+                    mergedRemoveCursor++;
+                }
+
+                if (mergedRemoveCursor < mergedRemoves.Length &&
+                    mergedRemoves[mergedRemoveCursor].Entity.Value == entityValue)
+                {
+                    return false;
+                }
+
+                if (mergedUpdateCursor < mergedUpdates.Length &&
+                    mergedUpdates[mergedUpdateCursor].Entity.Value == entityValue)
+                {
+                    if (updateCount >= updates.Length)
+                    {
+                        return false;
+                    }
+
+                    updates[updateCount++] = mergedUpdates[mergedUpdateCursor];
+                }
+            }
+
+            var currentCursor = 0;
+            for (var baseIndex = 0; baseIndex < baseCount; baseIndex++)
+            {
+                var entity = _visibleBase[baseIndex];
+                var entityValue = entity.Value;
+                while (currentCursor < currentCount &&
+                       _visibleCurrent[currentCursor].Value < entityValue)
+                {
+                    currentCursor++;
+                }
+
+                if (currentCursor < currentCount &&
+                    _visibleCurrent[currentCursor].Value == entityValue)
+                {
+                    continue;
+                }
+
+                if (removeCount >= removes.Length)
+                {
+                    return false;
+                }
+
+                removes[removeCount++] = new DeltaRemoveRecord(
+                    entity, ResolveRemoveCause(entity));
+            }
+
+            changeSet = buffer.AsChangeSet(addCount, updateCount, removeCount);
+            return true;
+        }
+
+        /// <summary>
         /// Why a <c>1 → 0</c> visibility transition is reported to the client.
         /// An entity that left the authoritative roster is destroyed; one
         /// that is still captured but left the player's view is fog-hidden —
@@ -958,11 +1128,21 @@ namespace GlobalFront.Server.Replication
                     var unit = capture[index];
                     if (filterActive)
                     {
-                        var entityValue = unit.Entity.Value;
-                        if (entityValue == 0 || entityValue > BitMask1024.BitCount ||
-                            !mask.IsSet((int)entityValue - 1))
+                        if (_entityFilter != null)
                         {
-                            continue;
+                            if (!_filter.IsVisible(tick, client.Player, unit.Entity))
+                            {
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            var entityValue = unit.Entity.Value;
+                            if (entityValue == 0 || entityValue > BitMask1024.BitCount ||
+                                !mask.IsSet((int)entityValue - 1))
+                            {
+                                continue;
+                            }
                         }
                     }
 
@@ -1025,12 +1205,38 @@ namespace GlobalFront.Server.Replication
         /// </summary>
         private void QueueKeyframe(ClientState client)
         {
-            client.NeedsKeyframe = true;
-            if (!client.KeyframeInFlight)
+            if (client.KeyframeInFlight || client.NeedsKeyframe)
             {
-                StartKeyframe(client, _lastCompletedTick);
-                PumpKeyframeSlices(client);
+                // A baseline is already being paced out (or is waiting for
+                // the next tick to retry a failed staging): duplicate requests
+                // must not reset its slices or schedule a second transfer.
+                _keyframeRestartSuppressedCount++;
+                return;
             }
+
+            client.NeedsKeyframe = true;
+            StartKeyframe(client, _lastCompletedTick);
+            PumpKeyframeSlices(client);
+        }
+
+        /// <summary>
+        /// Schedules a fresh baseline when a delta cannot represent the
+        /// interval. A request that arrives while a keyframe is already being
+        /// transferred is a duplicate: the in-flight transfer is left intact
+        /// and counted as suppressed. Once the previous keyframe has finished,
+        /// a new delta failure is a new need and starts the next snapshot
+        /// immediately, bounded only by the existing pacing/token budget.
+        /// </summary>
+        private void TryQueueFallbackKeyframe(ClientState client, ulong tick)
+        {
+            if (client.KeyframeInFlight || client.NeedsKeyframe)
+            {
+                _keyframeRestartSuppressedCount++;
+                return;
+            }
+
+            _keyframeFallbackCount++;
+            QueueKeyframe(client);
         }
 
         private void StartKeyframe(ClientState client, ulong tick)
@@ -1047,26 +1253,57 @@ namespace GlobalFront.Server.Replication
             // an anti-maphack filter (the next tick re-baselines once the mask
             // exists again).
             var filterActive = IsFilterActive;
+            var useEntitySet = filterActive && _entityFilter != null;
             var maskAvailable = !filterActive;
             var mask = default(BitMask1024);
-            if (filterActive)
+            var visibleCount = 0;
+            if (filterActive && useEntitySet)
+            {
+                maskAvailable = _entityFilter.TryCopyVisibleEntities(
+                    tick, client.Player, _visibleCurrent, out visibleCount);
+            }
+            else if (filterActive)
             {
                 maskAvailable = _filter.TryGetVisibilityMask(tick, client.Player, out mask);
             }
 
             var addCount = 0;
+            var visibleCursor = 0;
             for (var index = 0; index < unitCount; index++)
             {
                 var unit = capture[index];
                 if (filterActive)
                 {
-                    var entityValue = unit.Entity.Value;
-                    if (!maskAvailable ||
-                        entityValue == 0 ||
-                        entityValue > BitMask1024.BitCount ||
-                        !mask.IsSet((int)entityValue - 1))
+                    if (useEntitySet)
                     {
-                        continue;
+                        if (!maskAvailable)
+                        {
+                            continue;
+                        }
+
+                        var entityValue = unit.Entity.Value;
+                        while (visibleCursor < visibleCount &&
+                               _visibleCurrent[visibleCursor].Value < entityValue)
+                        {
+                            visibleCursor++;
+                        }
+
+                        if (visibleCursor >= visibleCount ||
+                            _visibleCurrent[visibleCursor].Value != entityValue)
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        var entityValue = unit.Entity.Value;
+                        if (!maskAvailable ||
+                            entityValue == 0 ||
+                            entityValue > BitMask1024.BitCount ||
+                            !mask.IsSet((int)entityValue - 1))
+                        {
+                            continue;
+                        }
                     }
                 }
 
@@ -1221,8 +1458,7 @@ namespace GlobalFront.Server.Replication
             {
                 // The client's base predates the retained window and no newer
                 // baseline is on the wire: only a keyframe can restore it.
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, _lastCompletedTick);
             }
         }
 
@@ -1258,15 +1494,13 @@ namespace GlobalFront.Server.Replication
             {
                 if (!TryBuildFilteredDelta(client, baseTick, target, out merged))
                 {
-                    _keyframeFallbackCount++;
-                    QueueKeyframe(client);
+                    TryQueueFallbackKeyframe(client, target);
                     return;
                 }
             }
             else if (!_ring.TryMergeRange(baseTick, target, _builder))
             {
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, target);
                 return;
             }
             else
@@ -1298,8 +1532,7 @@ namespace GlobalFront.Server.Replication
                     out var emptyWritten);
                 if (emptyEncode != DeltaCodecResult.Ok)
                 {
-                    _keyframeFallbackCount++;
-                    QueueKeyframe(client);
+                    TryQueueFallbackKeyframe(client, target);
                     return;
                 }
 
@@ -1326,8 +1559,7 @@ namespace GlobalFront.Server.Replication
             if (sizeResult != DeltaCodecResult.Ok ||
                 encodedSize > payloadLimit)
             {
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, target);
                 return;
             }
 
@@ -1349,8 +1581,7 @@ namespace GlobalFront.Server.Replication
                 out var written);
             if (encodeResult != DeltaCodecResult.Ok)
             {
-                _keyframeFallbackCount++;
-                QueueKeyframe(client);
+                TryQueueFallbackKeyframe(client, target);
                 return;
             }
 

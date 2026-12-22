@@ -165,6 +165,35 @@ namespace GlobalFront.Core.Visibility
             Span<BitMask1024> playerVisibilityOut,
             int sightRadiusMm = SimulationConstants.DefaultSightRadiusMm)
         {
+            CalculateVisibilityCore(
+                units, unitCount, playerVisibilityOut, sightRadiusMm, useDenseSlots: false);
+        }
+
+        /// <summary>
+        /// Computes every player's visibility mask using dense slot indices
+        /// instead of entity-id-derived bits: bit <c>i</c> belongs to
+        /// <paramref name="units"/>[<c>i</c>]. The caller owns the mapping from
+        /// slot to real entity id (for example the per-tick slot owner table
+        /// of <c>VisibilityHistoryRing</c>). Existing callers that address
+        /// entity ids 1..1024 keep using <see cref="CalculateVisibility"/>.
+        /// </summary>
+        public void CalculateVisibilityForSlots(
+            ReadOnlySpan<VisibilityUnitSnapshot> units,
+            int unitCount,
+            Span<BitMask1024> playerVisibilityOut,
+            int sightRadiusMm = SimulationConstants.DefaultSightRadiusMm)
+        {
+            CalculateVisibilityCore(
+                units, unitCount, playerVisibilityOut, sightRadiusMm, useDenseSlots: true);
+        }
+
+        private void CalculateVisibilityCore(
+            ReadOnlySpan<VisibilityUnitSnapshot> units,
+            int unitCount,
+            Span<BitMask1024> playerVisibilityOut,
+            int sightRadiusMm,
+            bool useDenseSlots)
+        {
             if (unitCount < 0 || unitCount > units.Length)
             {
                 throw new ArgumentOutOfRangeException(
@@ -220,7 +249,9 @@ namespace GlobalFront.Core.Visibility
                 _unitCellX[unitIndex] = cellX;
                 _unitCellZ[unitIndex] = cellZ;
                 _unitOwner[unitIndex] = unit.Owner.Value;
-                _unitBitIndex[unitIndex] = ResolveBitIndex(unit.Entity);
+                _unitBitIndex[unitIndex] = useDenseSlots
+                    ? unitIndex
+                    : ResolveBitIndex(unit.Entity);
 
                 if (cellX < minCellX)
                 {

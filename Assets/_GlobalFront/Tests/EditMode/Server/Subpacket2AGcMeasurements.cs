@@ -249,30 +249,56 @@ namespace GlobalFront.Tests.EditMode.Server
         [Test]
         public void LargeDeadRoster_Sweep_IsAllocationFree()
         {
+            // Subpackage 2B-2 migration: corpses now expire after
+            // MatchServer.CorpseRetentionTicks, so the old one-kill-per-tick
+            // 950-tick setup no longer leaves ~900 corpses. The real load is
+            // preserved as a mass death: 200 shooters kill 800 passive targets
+            // across ticks 1..4 (800 corpses in the roster within the retention
+            // window), and the measured 200 ticks still walk the full 1001-unit
+            // roster with expiry active outside the window.
             var server = new MatchServer();
-            var attacker = server.SpawnUnit(
-                PlayerOne, new CombatStats(1_000_000, 100_000, 200_000, 1),
-                new WorldPointMm(0, 0), 500, autoAcquire: true, UnitKinds.Tank);
-            // A far P2 survivor keeps the match non-terminal after the 900
-            // targets die, so the measured ticks really run the roster sweep
-            // (outside the 18 000 mm auto-acquire radius — never targeted).
+            const int attackerCount = 200;
+            const int targetCount = 800;
+
+            var attackers = new EntityId[attackerCount];
+            for (int i = 0; i < attackerCount; i++)
+            {
+                attackers[i] = server.SpawnUnit(
+                    PlayerOne, new CombatStats(1_000_000, 100_000, 200_000, 1),
+                    new WorldPointMm(i * 10, 0), 500, autoAcquire: false, UnitKinds.Tank);
+            }
+
+            // Far P2 survivor keeps the match non-terminal after all targets die.
             server.SpawnUnit(
                 PlayerTwo, new CombatStats(100, 1, 0, 1), new WorldPointMm(150_000, 0), 500);
 
-            // 900 passive 1-HP targets inside the 18 000 mm auto-acquire radius,
-            // all spawned before warmup; the attacker kills one per tick.
-            const int targetCount = 900;
+            var targets = new EntityId[targetCount];
             for (int i = 0; i < targetCount; i++)
             {
-                int col = i % 30;
-                int row = i / 30;
-                server.SpawnUnit(
+                int col = i % 40;
+                int row = i / 40;
+                targets[i] = server.SpawnUnit(
                     PlayerTwo, new CombatStats(1, 1, 0, 1),
-                    new WorldPointMm(col * 500 - 7_250, row * 500 - 7_250), 500,
+                    new WorldPointMm(col * 500 - 9_750, row * 500 - 4_750), 500,
                     autoAcquire: false, UnitKinds.Tank);
             }
 
-            server.ExecuteTicks(950);
+            uint sequence = 1;
+            for (int round = 0; round < 4; round++)
+            {
+                ulong tick = server.CurrentTick + 1 + (ulong)round;
+                for (int i = 0; i < attackerCount; i++)
+                {
+                    int targetIndex = (round * attackerCount) + i;
+                    Assert.That(
+                        server.TryEnqueueAttack(
+                            new CommandHeader(PlayerOne, sequence++, tick, GameCommandType.Attack),
+                            new[] { attackers[i] }, targets[targetIndex]),
+                        Is.EqualTo(MatchCommandRejection.None));
+                }
+            }
+
+            server.ExecuteTicks(20);
             int corpses = 0;
             var snapshots = new ServerUnitSnapshot[server.UnitCount];
             int copied = server.CopySnapshots(snapshots);
@@ -283,17 +309,26 @@ namespace GlobalFront.Tests.EditMode.Server
                     corpses++;
                 }
             }
-            UnityEngine.Debug.Log($"[2A GC] large dead roster: {corpses} corpses of {copied} units before the window.");
+            int living = server.LivingUnitCount;
+            UnityEngine.Debug.Log(
+                $"[2A GC] large dead roster: {corpses} corpses, {living} living, {copied} units, " +
+                $"tick={server.CurrentTick}, retention={MatchServer.CorpseRetentionTicks}.");
             Assert.That(corpses, Is.GreaterThanOrEqualTo(800),
                 "the window must walk a large dead roster");
-            Assert.That(server.TryGetUnit(attacker, out var alive) && alive.CurrentHealth > 0, Is.True);
+            Assert.That(living, Is.EqualTo(attackerCount + 1));
+            Assert.That(server.RetainedCorpseCount, Is.EqualTo(corpses));
 
             var start = DateTime.UtcNow;
             long blocks = MeasureWindow(
-                "large dead roster sweep (200 ticks, ~900 corpses)",
+                "large dead roster sweep (200 ticks, 800 corpses)",
                 () => server.ExecuteTicks(200));
             double elapsedMs = (DateTime.UtcNow - start).TotalMilliseconds;
-            UnityEngine.Debug.Log($"[2A GC] large dead roster: 200 ticks over {corpses} corpses took {elapsedMs:F1} ms.");
+            UnityEngine.Debug.Log(
+                $"[2A GC] large dead roster: 200 ticks over {corpses} corpses took {elapsedMs:F1} ms, " +
+                $"tick={server.CurrentTick}, retained={server.RetainedCorpseCount}, living={server.LivingUnitCount}.");
+            Assert.That(server.RetainedCorpseCount, Is.EqualTo(800),
+                "the 200-tick window stays inside CorpseRetentionTicks");
+            Assert.That(server.LivingUnitCount, Is.EqualTo(attackerCount + 1));
 
             Assert.That(blocks, Is.EqualTo(0),
                 "walking a large processed-corpse roster allocates nothing");

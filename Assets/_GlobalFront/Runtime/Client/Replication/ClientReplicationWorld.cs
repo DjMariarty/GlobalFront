@@ -288,6 +288,9 @@ namespace GlobalFront.Client.Replication
         /// <summary>Tombstones with cause <see cref="DeltaRemoveCause.FogOfWarHidden"/>.</summary>
         public int FogOfWarRemoveCount { get; private set; }
 
+        /// <summary>Free slots currently available for ADD records.</summary>
+        public int FreeCapacity => _freeCount;
+
         /// <summary>True when <paramref name="additionalUnits"/> more ADDs fit.</summary>
         public bool HasCapacityFor(int additionalUnits) =>
             additionalUnits >= 0 && additionalUnits <= _freeCount;

@@ -278,6 +278,27 @@ namespace GlobalFront.Server
         /// <summary>Commands may be scheduled this far ahead of the current tick.</summary>
         public const ulong AcceptedFutureTicks = 60;
 
+        /// <summary>
+        /// How many completed ticks a dead record is retained in the roster and
+        /// snapshots. A unit that dies on tick T (combat resolution or a live
+        /// cancel; the sweep that runs in tick T assigns T) stays addressable
+        /// as a zero-health corpse while CurrentTick is in [T, T + R - 1] and is
+        /// evicted by the entry sweep of tick T + R (before its commands run).
+        /// Deliberately independent from the 120-tick visibility history.
+        /// Capacity pressure may evict the oldest fully cleaned corpse earlier
+        /// (including a fresh one), so retention is a maximum under no pressure.
+        /// </summary>
+        public const int CorpseRetentionTicks = 300;
+
+        /// <summary>Largest entity id the delta wire codec can encode (signed 63-bit varint).</summary>
+        public const ulong MaxEncodableEntityValue = (ulong)long.MaxValue;
+
+        private struct IdGap
+        {
+            public ulong Start;
+            public ulong End;
+        }
+
         private readonly Dictionary<EntityId, UnitRecord> _units =
             new Dictionary<EntityId, UnitRecord>();
 
@@ -328,6 +349,15 @@ namespace GlobalFront.Server
             new Dictionary<PlayerId, uint>();
 
         private ulong _nextEntityValue = 1;
+
+        /// <summary>
+        /// Never-issued id ranges below <see cref="_nextEntityValue"/> created by
+        /// explicit high ids (e.g. explicit 900 leaves 1..899 unissued). Auto
+        /// allocation never walks these ranges; an explicit id below the counter
+        /// is accepted only while it is still in a gap, so a retired id cannot
+        /// be recycled without keeping an eternal set of every auto id.
+        /// </summary>
+        private readonly List<IdGap> _unissuedIdRanges = new List<IdGap>();
 
         /// <summary>
         /// M2 remediation (P1-10): the largest grid cell whose 500 mm mapping
@@ -677,6 +707,12 @@ namespace GlobalFront.Server
             /// health — the flag never removes the record.
             /// </summary>
             public bool DeathCleanupDone;
+
+            /// <summary>
+            /// Completed tick on which the corpse was first processed as dead.
+            /// Natural eviction happens at DeathTick + CorpseRetentionTicks.
+            /// </summary>
+            public ulong DeathTick;
         }
 
         /// <summary>
@@ -766,6 +802,30 @@ namespace GlobalFront.Server
 
         public int UnitCount => _units.Count;
 
+        /// <summary>Number of living records in the roster.</summary>
+        public int LivingUnitCount
+        {
+            get
+            {
+                var count = 0;
+                for (var index = 0; index < _orderedUnits.Count; index++)
+                {
+                    if (_orderedUnits[index].Combat.IsAlive)
+                    {
+                        count++;
+                    }
+                }
+
+                return count;
+            }
+        }
+
+        /// <summary>Number of retained zero-health corpses in the roster.</summary>
+        public int RetainedCorpseCount => _units.Count - LivingUnitCount;
+
+        /// <summary>Next automatically assigned entity id (diagnostic).</summary>
+        public ulong NextEntityValue => _nextEntityValue;
+
         /// <summary>
         /// Read-only observation surface for the construction foundations
         /// (Step 5.2.4). The server methods below are the only writers inside the
@@ -830,7 +890,7 @@ namespace GlobalFront.Server
                 throw new ArgumentNullException(nameof(config));
             }
 
-            if (_units.Count > 0)
+            if (_matchInitialized || _units.Count > 0)
             {
                 throw new InvalidOperationException(
                     "Match has already been initialized. InitializeMatch can only be called on an empty server.");
@@ -841,6 +901,14 @@ namespace GlobalFront.Server
                 throw new InvalidOperationException(
                     $"Cannot initialize match: template asks for {config.UnitCount} units " +
                     $"and the match capacity is {SimulationConstants.MaxUnitsPerMatch}.");
+            }
+
+            if (config.UnitCount > 0 &&
+                (_nextEntityValue == 0 ||
+                 _nextEntityValue > MaxEncodableEntityValue - (ulong)config.UnitCount + 1UL))
+            {
+                throw new InvalidOperationException(
+                    "Cannot initialize match: the encodable entity id space is exhausted.");
             }
 
             var entityIds = new EntityId[config.UnitCount];
@@ -966,11 +1034,20 @@ namespace GlobalFront.Server
             ushort blueprintId = 0)
         {
             ValidateUnitSpec(owner, stats, position, speedMmPerTick);
+            if (!IsAutoEntityIdAvailable())
+            {
+                throw new InvalidOperationException(
+                    "Cannot spawn unit: the encodable entity id space is exhausted.");
+            }
+
             ValidateCapacity();
 
-            var entity = new EntityId(_nextEntityValue++);
-            return SpawnUnitCore(
+            var entityValue = _nextEntityValue;
+            var entity = new EntityId(entityValue);
+            var spawned = SpawnUnitCore(
                 entity, owner, stats, position, speedMmPerTick, autoAcquire, unitKind, blueprintId);
+            _nextEntityValue = entityValue + 1;
+            return spawned;
         }
 
         /// <summary>
@@ -1004,9 +1081,10 @@ namespace GlobalFront.Server
             byte unitKind = UnitKinds.Unknown,
             ushort blueprintId = 0)
         {
-            if (!entity.IsValid)
+            if (!entity.IsValid || !IsEntityIdEncodable(entity.Value))
             {
-                throw new ArgumentException("Entity must be valid.", nameof(entity));
+                throw new ArgumentException(
+                    "Entity must be valid and fit the 63-bit wire id space.", nameof(entity));
             }
 
             if (_units.ContainsKey(entity))
@@ -1015,16 +1093,19 @@ namespace GlobalFront.Server
                     $"Entity {entity} already exists.", nameof(entity));
             }
 
+            if (!IsExplicitEntityIdAvailable(entity.Value))
+            {
+                throw new ArgumentException(
+                    $"Entity {entity} has already been issued and cannot be reused.", nameof(entity));
+            }
+
             ValidateUnitSpec(owner, stats, position, speedMmPerTick);
             ValidateCapacity();
 
-            if (_nextEntityValue <= entity.Value)
-            {
-                _nextEntityValue = entity.Value + 1;
-            }
-
-            return SpawnUnitCore(
+            var spawned = SpawnUnitCore(
                 entity, owner, stats, position, speedMmPerTick, autoAcquire, unitKind, blueprintId);
+            CommitExplicitEntityId(entity.Value);
+            return spawned;
         }
 
         /// <summary>
@@ -1040,12 +1121,186 @@ namespace GlobalFront.Server
         /// </exception>
         private void ValidateCapacity()
         {
-            if (_units.Count >= SimulationConstants.MaxUnitsPerMatch)
+            if (_units.Count >= SimulationConstants.MaxUnitsPerMatch &&
+                !TryEvictOldestProcessedCorpse())
             {
                 throw new InvalidOperationException(
                     $"Cannot spawn unit: match has reached capacity of " +
-                    $"{SimulationConstants.MaxUnitsPerMatch} units.");
+                    $"{SimulationConstants.MaxUnitsPerMatch} units and holds no evictable corpse.");
             }
+        }
+
+        private bool IsAutoEntityIdAvailable() =>
+            _nextEntityValue != 0 && _nextEntityValue <= MaxEncodableEntityValue;
+
+        private static bool IsEntityIdEncodable(ulong value) =>
+            value != 0 && value <= MaxEncodableEntityValue;
+
+        private bool IsExplicitEntityIdAvailable(ulong value)
+        {
+            if (!IsEntityIdEncodable(value) || _units.ContainsKey(new EntityId(value)))
+            {
+                return false;
+            }
+
+            if (value >= _nextEntityValue)
+            {
+                return true;
+            }
+
+            return IsInUnissuedIdRange(value);
+        }
+
+        private bool IsInUnissuedIdRange(ulong value)
+        {
+            for (var index = 0; index < _unissuedIdRanges.Count; index++)
+            {
+                var range = _unissuedIdRanges[index];
+                if (value >= range.Start && value <= range.End)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void CommitExplicitEntityId(ulong value)
+        {
+            if (value >= _nextEntityValue)
+            {
+                if (_nextEntityValue < value)
+                {
+                    _unissuedIdRanges.Add(new IdGap
+                    {
+                        Start = _nextEntityValue,
+                        End = value - 1
+                    });
+                }
+
+                _nextEntityValue = value + 1;
+                return;
+            }
+
+            for (var index = 0; index < _unissuedIdRanges.Count; index++)
+            {
+                var range = _unissuedIdRanges[index];
+                if (value < range.Start || value > range.End)
+                {
+                    continue;
+                }
+
+                if (range.Start == range.End)
+                {
+                    _unissuedIdRanges.RemoveAt(index);
+                }
+                else if (value == range.Start)
+                {
+                    range.Start = value + 1;
+                    _unissuedIdRanges[index] = range;
+                }
+                else if (value == range.End)
+                {
+                    range.End = value - 1;
+                    _unissuedIdRanges[index] = range;
+                }
+                else
+                {
+                    var tail = new IdGap { Start = value + 1, End = range.End };
+                    range.End = value - 1;
+                    _unissuedIdRanges[index] = range;
+                    _unissuedIdRanges.Insert(index + 1, tail);
+                }
+
+                return;
+            }
+        }
+
+        /// <summary>
+        /// Central roster-capacity gate shared by every spawn entrance. When the
+        /// roster is full, the oldest fully cleaned corpse is evicted early
+        /// (deterministic tie-break by entity id); a fresh corpse is cleaned
+        /// first. Returns false only when every slot is a living unit.
+        /// </summary>
+        private bool TryEnsureRosterCapacity()
+        {
+            if (_units.Count < SimulationConstants.MaxUnitsPerMatch)
+            {
+                return true;
+            }
+
+            return TryEvictOldestProcessedCorpse();
+        }
+
+        /// <summary>True when a spawn can be made room for without mutating anything yet.</summary>
+        private bool HasRosterCapacityForOne()
+        {
+            if (_units.Count < SimulationConstants.MaxUnitsPerMatch)
+            {
+                return true;
+            }
+
+            for (var index = 0; index < _orderedUnits.Count; index++)
+            {
+                if (!_orderedUnits[index].Combat.IsAlive)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Frees one roster slot by evicting the oldest dead record, tie-breaking
+        /// equal death ticks by ascending entity id. Registrations are released
+        /// exactly once before the record leaves the dictionaries and the sorted
+        /// roster; living records are never evicted.
+        /// </summary>
+        private bool TryEvictOldestProcessedCorpse()
+        {
+            var bestIndex = -1;
+            var bestDeathTick = ulong.MaxValue;
+            var bestId = ulong.MaxValue;
+            for (var index = 0; index < _orderedUnits.Count; index++)
+            {
+                var unit = _orderedUnits[index];
+                if (unit.Combat.IsAlive)
+                {
+                    continue;
+                }
+
+                var deathTick = unit.DeathCleanupDone ? unit.DeathTick : CurrentTick;
+                var entityValue = unit.Combat.Entity.Value;
+                if (bestIndex < 0 ||
+                    deathTick < bestDeathTick ||
+                    (deathTick == bestDeathTick && entityValue < bestId))
+                {
+                    bestIndex = index;
+                    bestDeathTick = deathTick;
+                    bestId = entityValue;
+                }
+            }
+
+            if (bestIndex < 0)
+            {
+                return false;
+            }
+
+            var victim = _orderedUnits[bestIndex];
+            if (!victim.DeathCleanupDone)
+            {
+                CleanupDeadUnit(victim);
+            }
+
+            if (!victim.DeathCleanupDone)
+            {
+                return false;
+            }
+
+            _units.Remove(victim.Combat.Entity);
+            _orderedUnits.RemoveAt(bestIndex);
+            return true;
         }
 
         private EntityId SpawnUnitCore(
@@ -1318,16 +1573,22 @@ namespace GlobalFront.Server
         {
             CurrentTick++;
 
-            if (Outcome.IsTerminal || UnitCount == 0)
+            if (Outcome.IsTerminal)
             {
                 // Orders scheduled for a future tick can never run once this method
                 // stops executing them, so their buckets are released instead of
                 // sitting in the dictionary for the rest of the match.
-                if (Outcome.IsTerminal)
-                {
-                    ReleaseAllScheduledCommands();
-                }
+                ReleaseAllScheduledCommands();
 
+                // Even a finished match must retire processed corpses by the
+                // ordinary T+R rule as CurrentTick advances; this only compacts
+                // the roster and never resumes simulation, commands or combat.
+                SweepDeadUnits();
+                return;
+            }
+
+            if (UnitCount == 0)
+            {
                 return;
             }
 
@@ -1364,6 +1625,37 @@ namespace GlobalFront.Server
                     CleanupDeadUnit(unit);
                 }
             }
+
+            // Natural corpse expiry: stable compaction keeps the roster in
+            // strictly ascending entity-id order (no swap-and-pop), and only
+            // records whose registrations were released above may be removed.
+            int count = _orderedUnits.Count;
+            int write = 0;
+            for (int read = 0; read < count; read++)
+            {
+                UnitRecord unit = _orderedUnits[read];
+                bool expired = !unit.Combat.IsAlive &&
+                               unit.DeathCleanupDone &&
+                               CurrentTick >= unit.DeathTick &&
+                               CurrentTick - unit.DeathTick >= (ulong)CorpseRetentionTicks;
+                if (expired)
+                {
+                    _units.Remove(unit.Combat.Entity);
+                    continue;
+                }
+
+                if (write != read)
+                {
+                    _orderedUnits[write] = unit;
+                }
+
+                write++;
+            }
+
+            if (write < count)
+            {
+                _orderedUnits.RemoveRange(write, count - write);
+            }
         }
 
         /// <summary>
@@ -1383,7 +1675,13 @@ namespace GlobalFront.Server
         /// </summary>
         private void CleanupDeadUnit(UnitRecord unit)
         {
+            if (unit.DeathCleanupDone)
+            {
+                return;
+            }
+
             ulong entityId = unit.Combat.Entity.Value;
+            unit.DeathTick = CurrentTick;
 
             // Audit finding 09 (2B-1): a dead builder releases its own site binding
             // in the death tick, so the slot is free for a replacement command at
@@ -1632,7 +1930,29 @@ namespace GlobalFront.Server
                 return;
             }
 
-            int availableSlots = Math.Max(0, SimulationConstants.MaxUnitsPerMatch - _units.Count);
+            int idSlots = 0;
+            if (IsAutoEntityIdAvailable())
+            {
+                ulong remainingIds = MaxEncodableEntityValue - _nextEntityValue + 1UL;
+                idSlots = remainingIds > (ulong)SimulationConstants.MaxUnitsPerMatch
+                    ? SimulationConstants.MaxUnitsPerMatch
+                    : (int)remainingIds;
+            }
+
+            // Under capacity pressure a ready order may evict the oldest fully
+            // cleaned corpse early so production is not stalled. Only as many
+            // slots are opened as factories could actually complete this tick.
+            int potentialCompletions = Math.Min(CountProductionCompletionsThisTick(), idSlots);
+            int freeSlots = Math.Max(0, SimulationConstants.MaxUnitsPerMatch - _units.Count);
+            int needed = potentialCompletions - freeSlots;
+            while (needed > 0 && TryEvictOldestProcessedCorpse())
+            {
+                needed--;
+            }
+
+            int availableSlots = idSlots == 0
+                ? 0
+                : Math.Min(Math.Max(0, SimulationConstants.MaxUnitsPerMatch - _units.Count), idSlots);
             int completedCount = _production.AdvanceTick(
                 _powerLedger, _buildingPlacement, _productionCompletionsScratch, availableSlots);
 
@@ -1641,7 +1961,8 @@ namespace GlobalFront.Server
                 ProductionCompletedUnit completed = _productionCompletionsScratch[index];
                 ProducedUnitBlueprint blueprint = ResolveBlueprint(completed.BlueprintId);
 
-                var entity = new EntityId(_nextEntityValue++);
+                var entityValue = _nextEntityValue;
+                var entity = new EntityId(entityValue);
                 SpawnUnitCore(
                     entity,
                     completed.Owner,
@@ -1651,6 +1972,7 @@ namespace GlobalFront.Server
                     blueprint.AutoAcquire,
                     blueprint.UnitKind,
                     completed.BlueprintId);
+                _nextEntityValue = entityValue + 1;
 
                 RegisterProducedEconomyUnit(entity, completed, blueprint);
 
@@ -1664,6 +1986,53 @@ namespace GlobalFront.Server
                     unitRecord.AutoAcquireEnemies = false;
                 }
             }
+        }
+
+        /// <summary>
+        /// Number of factories whose queue head can complete on this tick with
+        /// the current power rate (at most one per building). Used only to size
+        /// early corpse eviction under capacity pressure; a factory cannot lose
+        /// its held order when no evictable corpse exists.
+        /// </summary>
+        private int CountProductionCompletionsThisTick()
+        {
+            int possible = 0;
+            for (int index = 0; index < _production.Count; index++)
+            {
+                BuildingProductionState state = _production.GetAt(index);
+                if (state.QueueCount == 0 ||
+                    !_production.TryGetQueueItem(state.BuildingEntityId, 0, out var head))
+                {
+                    continue;
+                }
+
+                if (head.RemainingTicks == 0)
+                {
+                    possible++;
+                    continue;
+                }
+
+                bool isLowPower = _powerLedger != null &&
+                                  _powerLedger.GetPowerState(state.Owner).IsLowPower &&
+                                  !_powerLedger.IsPowerExempt(state.Owner);
+                int rateMilli = isLowPower
+                    ? ProductionQueueRegistry.LowPowerProductionRatePermille
+                    : ProductionQueueRegistry.NormalProductionRatePermille;
+                int accumulator = state.WorkMilliAccumulator + rateMilli;
+                int remaining = head.RemainingTicks;
+                while (accumulator >= 1000 && remaining > 0)
+                {
+                    remaining--;
+                    accumulator -= 1000;
+                }
+
+                if (remaining == 0)
+                {
+                    possible++;
+                }
+            }
+
+            return possible;
         }
 
         /// <summary>
@@ -2233,8 +2602,9 @@ namespace GlobalFront.Server
             }
 
             // Roster capacity decided at T (a spawn by an earlier command in
-            // this tick may have filled it).
-            if (_units.Count >= SimulationConstants.MaxUnitsPerMatch)
+            // this tick may have filled it). Eviction of an old corpse happens
+            // only after all validation gates pass, inside TryStartBuildingCore.
+            if (!HasRosterCapacityForOne() || !IsAutoEntityIdAvailable())
             {
                 return MatchCommandRejection.ConstructionRejected;
             }
@@ -3155,13 +3525,15 @@ namespace GlobalFront.Server
                 return false;
             }
 
-            if (buildingEntityId == 0 || _units.ContainsKey(new EntityId(buildingEntityId)))
+            if (!IsEntityIdEncodable(buildingEntityId) ||
+                _units.ContainsKey(new EntityId(buildingEntityId)) ||
+                !IsExplicitEntityIdAvailable(buildingEntityId))
             {
                 rejection = ConstructionStartRejection.InvalidEntityId;
                 return false;
             }
 
-            if (_units.Count >= SimulationConstants.MaxUnitsPerMatch)
+            if (!HasRosterCapacityForOne())
             {
                 rejection = ConstructionStartRejection.RosterFull;
                 return false;
@@ -3190,13 +3562,20 @@ namespace GlobalFront.Server
                 return false;
             }
 
-            // Same high-water discipline as SpawnUnitWithEntity: a caller-supplied
-            // id above the current mark must never collide with a later
-            // server-allocated id.
-            if (_nextEntityValue <= buildingEntityId)
+            if (_units.Count >= SimulationConstants.MaxUnitsPerMatch &&
+                !TryEvictOldestProcessedCorpse())
             {
-                _nextEntityValue = buildingEntityId + 1;
+                _construction.TryCancel(buildingEntityId, out _);
+                _powerLedger.UnregisterBuilding(player, buildingEntityId);
+                rejection = ConstructionStartRejection.RosterFull;
+                return false;
             }
+
+            // Claim the explicit id only after every other gate succeeded:
+            // auto ids equal to the counter simply advance it, ids below the
+            // counter must still be inside an unissued gap and are consumed
+            // there.
+            CommitExplicitEntityId(buildingEntityId);
 
             SpawnUnitCore(
                 new EntityId(buildingEntityId),

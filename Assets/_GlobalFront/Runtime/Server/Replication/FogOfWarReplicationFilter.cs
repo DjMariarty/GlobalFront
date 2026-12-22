@@ -16,12 +16,13 @@ namespace GlobalFront.Server.Replication
     /// engine into a preallocated mask array and records the masks for the
     /// target tick. Neither the copy nor the query allocates.
     ///
-    /// Entity ids outside the mask range 1..1024 cannot be addressed by
-    /// <see cref="BitMask1024"/>: they are skipped and counted in
-    /// <see cref="IgnoredUnitCount"/> instead of throwing, so a world that
-    /// briefly outgrows the mask capacity never takes the replication tick
-    /// down. A skipped unit is invisible to every player — the fail-closed
-    /// direction for an anti-maphack filter.
+    /// Mask bits are dense live-unit slots 0..1023, not real entity ids: each
+    /// tick the live snapshots (supplied in ascending entity-id order) receive
+    /// slots 0..count-1 and the same record stores the slot owner table in
+    /// <see cref="VisibilityHistoryRing"/>. Valid high ids such as 1025 or
+    /// 2048 are therefore replicated normally and never counted in
+    /// <see cref="IgnoredUnitCount"/>; only an invalid id 0 or a live count
+    /// beyond the 1024-slot capacity is ignored (fail-closed).
     ///
     /// Units with <c>CurrentHealth &lt;= 0</c> are excluded from the vision
     /// world entirely: a dead unit is neither a sight source nor part of any
@@ -35,12 +36,14 @@ namespace GlobalFront.Server.Replication
     /// mid-match leaves older mask ticks missing, which simply routes affected
     /// receivers through a fresh keyframe.
     /// </summary>
-    public sealed class FogOfWarReplicationFilter : IReplicationFilter
+    public sealed class FogOfWarReplicationFilter : IReplicationFilter, IVisibilityEntitySetFilter
     {
         private readonly VisibilityEngine _engine;
         private readonly VisibilityHistoryRing _history;
         private readonly VisibilityUnitSnapshot[] _units =
             new VisibilityUnitSnapshot[VisibilityEngine.MaxTrackedUnits];
+        private readonly EntityId[] _slotOwners =
+            new EntityId[VisibilityHistoryRing.SlotOwnerCapacity];
         private readonly BitMask1024[] _masks = new BitMask1024[VisibilityEngine.MaxPlayers + 1];
         private readonly int _sightRadiusMm;
 
@@ -72,7 +75,7 @@ namespace GlobalFront.Server.Replication
         /// <summary>The retained per-tick masks (diagnostics).</summary>
         public VisibilityHistoryRing History => _history;
 
-        /// <summary>Units skipped because their entity id is outside 1..1024.</summary>
+        /// <summary>Units skipped because of an invalid id 0 or a live count beyond 1024 slots.</summary>
         public int IgnoredUnitCount { get; private set; }
 
         /// <summary>Marks a player as a team member; allies become mutually visible.</summary>
@@ -100,8 +103,7 @@ namespace GlobalFront.Server.Replication
             {
                 var unit = world[index];
                 var entityValue = unit.Entity.Value;
-                if (entityValue == 0 || entityValue > BitMask1024.BitCount ||
-                    count >= _units.Length)
+                if (entityValue == 0 || count >= _units.Length)
                 {
                     IgnoredUnitCount++;
                     continue;
@@ -115,16 +117,20 @@ namespace GlobalFront.Server.Replication
                     continue;
                 }
 
+                // The source supplies live snapshots in ascending entity-id
+                // order; dense slots follow that order so the owner table stays
+                // sorted and binary search stays bounded.
+                _slotOwners[count] = unit.Entity;
                 _units[count++] = new VisibilityUnitSnapshot(
                     unit.Entity, unit.Owner, unit.Position);
             }
 
-            _engine.CalculateVisibility(
+            _engine.CalculateVisibilityForSlots(
                 new ReadOnlySpan<VisibilityUnitSnapshot>(_units, 0, count),
                 count,
                 _masks,
                 _sightRadiusMm);
-            _history.RecordTick(tick, _masks);
+            _history.RecordTick(tick, _masks, _slotOwners, count);
         }
 
         /// <inheritdoc />
@@ -140,16 +146,23 @@ namespace GlobalFront.Server.Replication
         }
 
         /// <inheritdoc />
-        public bool IsVisible(ulong tick, PlayerId player, EntityId entity)
+        public bool IsVisible(ulong tick, PlayerId player, EntityId entity) =>
+            IsEnabled && _history.IsVisible(tick, player, entity);
+
+        /// <inheritdoc />
+        public bool TryCopyVisibleEntities(
+            ulong tick,
+            PlayerId player,
+            Span<EntityId> destination,
+            out int count)
         {
-            var entityValue = entity.Value;
-            if (entityValue == 0 || entityValue > BitMask1024.BitCount)
+            if (!IsEnabled)
             {
+                count = 0;
                 return false;
             }
 
-            return TryGetVisibilityMask(tick, player, out var mask) &&
-                   mask.IsSet((int)entityValue - 1);
+            return _history.TryCopyVisibleEntities(tick, player, destination, out count);
         }
     }
 }
