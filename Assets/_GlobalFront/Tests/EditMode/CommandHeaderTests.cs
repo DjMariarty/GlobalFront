@@ -103,15 +103,15 @@ namespace GlobalFront.Tests.EditMode
         }
 
         [Test]
-        public void Validate_RejectsTypeBeyondTheCancelBound()
+        public void Validate_RejectsTypeBeyondTheAssignBuilderBound()
         {
             var header = new CommandHeader(
                 new PlayerId(1),
                 sequence: 1,
                 requestedTick: 100,
-                type: (GameCommandType)11);
+                type: (GameCommandType)12);
 
-            Assert.That(header.Validate(100, 2, 5), Is.EqualTo(CommandValidationResult.UnknownCommand), "the first byte past Cancel is unknown again");
+            Assert.That(header.Validate(100, 2, 5), Is.EqualTo(CommandValidationResult.UnknownCommand), "the first byte past AssignBuilder is unknown again");
         }
     }
 }

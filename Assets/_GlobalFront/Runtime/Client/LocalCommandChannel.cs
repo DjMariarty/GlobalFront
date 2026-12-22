@@ -101,6 +101,13 @@ namespace GlobalFront.Client
             int slotIndex) =>
             ToRejection(_host.TrySessionCancel(_session, header, target, slotIndex));
 
+        /// <inheritdoc/>
+        public MatchCommandRejection TrySubmitAssignBuilder(
+            CommandHeader header,
+            EntityId builder,
+            EntityId site) =>
+            ToRejection(_host.TrySessionAssignBuilder(_session, header, builder, site));
+
         /// <summary>
         /// Collapses the session-gated result onto the Phase 2.2 channel
         /// contract: any session-gate refusal surfaces as

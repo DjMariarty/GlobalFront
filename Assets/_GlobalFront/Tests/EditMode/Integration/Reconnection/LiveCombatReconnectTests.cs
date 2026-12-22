@@ -831,6 +831,17 @@ namespace GlobalFront.Tests.EditMode.Integration.Reconnection
                     ? MatchCommandRejection.None
                     : MatchCommandRejection.SessionRejected;
             }
+
+            public MatchCommandRejection TrySubmitAssignBuilder(
+                CommandHeader header,
+                CoreEntityId builder,
+                CoreEntityId site)
+            {
+                var length = CommandWireCodec.EncodeAssignBuilder(_buffer, header, builder, site);
+                return _link.SendCommand(_buffer, length)
+                    ? MatchCommandRejection.None
+                    : MatchCommandRejection.SessionRejected;
+            }
         }
     }
 }

@@ -751,6 +751,11 @@ namespace GlobalFront.Server
 
             public EntityId CancelTarget;
             public int CancelSlotIndex;
+
+            // Audit finding 09 (2B-1): deferred AssignBuilder. Both ids are stable
+            // values re-resolved against the live world at T.
+            public EntityId AssignBuilder;
+            public EntityId AssignSite;
         }
 
         /// <summary>Number of fully simulated ticks.</summary>
@@ -1380,6 +1385,13 @@ namespace GlobalFront.Server
         {
             ulong entityId = unit.Combat.Entity.Value;
 
+            // Audit finding 09 (2B-1): a dead builder releases its own site binding
+            // in the death tick, so the slot is free for a replacement command at
+            // T+1 (commands execute before AdvanceConstruction's RemoveDead). The
+            // site's own death path below still unassigns every bound builder;
+            // UnassignBuilder is an idempotent no-op for them.
+            _construction.UnassignBuilder(entityId);
+
             // An active frame: capture its builders before TryCancel unassigns
             // them, stop any still en-route move target, and drop the pending
             // factory exit. TryCancel also frees the placement record.
@@ -1432,7 +1444,8 @@ namespace GlobalFront.Server
         /// never acquire targets (<c>autoAcquire = false</c>) and nothing orders
         /// them to attack in Step 5.2.4, so the damage value is inert.
         /// </summary>
-        private static readonly CombatStats FrameStats = new CombatStats(500, 1, 0, 1);
+        private static readonly CombatStats FrameStats =
+            new CombatStats(ConstructionRegistry.FrameMaximumHealth, 1, 0, 1);
 
         /// <summary>
         /// Per-tick construction phase (Step 5.2.4, between movement and
@@ -2818,6 +2831,139 @@ namespace GlobalFront.Server
                 : MatchCommandRejection.InvalidPayload;
         }
 
+        /// <summary>
+        /// Wire-level AssignBuilder gate (audit finding 09, subpackage 2B-1).
+        /// Follows the Cancel policy: after a valid common header the sequence is
+        /// committed exactly once (including content refusals), the request is
+        /// validated statically at receipt and scheduled for its execute tick;
+        /// every dynamic condition — occupancy, current bindings, compatibility,
+        /// free slots — is decided at execution. Receipt mutates nothing except
+        /// the sequence watermark and the schedule.
+        /// </summary>
+        public MatchCommandRejection TryOrderAssignBuilder(
+            CommandHeader header,
+            EntityId builder,
+            EntityId site)
+        {
+            var headerRejection = ValidateCommonHeader(header, GameCommandType.AssignBuilder);
+            if (headerRejection != MatchCommandRejection.None)
+            {
+                return headerRejection;
+            }
+
+            CommitSequence(header.Player, header.Sequence);
+
+            var validation = ValidateAssignBuilderRequest(header, builder, site);
+            if (validation != MatchCommandRejection.None)
+            {
+                return validation;
+            }
+
+            var command = RentCommand();
+            command.Header = header;
+            command.AssignBuilder = builder;
+            command.AssignSite = site;
+            Schedule(command, header.RequestedTick);
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Static availability gate shared by AssignBuilder receipt and execution
+        /// (audit finding 09). Missing and foreign ids answer identically
+        /// (UnknownEntity), ownership runs before health (a foreign corpse is not
+        /// an oracle), an own corpse is EntityNotAlive, an own living non-builder
+        /// is BuilderRequired, and the target must be the player's own living
+        /// DozerWorker site in the construction registry. A declared faction map
+        /// with a missing or invalid slot fails closed with FactionMismatch; null
+        /// keeps the legacy unconstrained behaviour. Dynamic conditions are never
+        /// checked here.
+        /// </summary>
+        private MatchCommandRejection ValidateAssignBuilderRequest(
+            CommandHeader header,
+            EntityId builderEntity,
+            EntityId siteEntity)
+        {
+            if (!_units.TryGetValue(builderEntity, out var builder) ||
+                builder.Combat.Owner != header.Player)
+            {
+                return MatchCommandRejection.UnknownEntity;
+            }
+
+            if (!builder.Combat.IsAlive)
+            {
+                return MatchCommandRejection.EntityNotAlive;
+            }
+
+            if (!FactionRosterCompletenessValidator.IsBuilderBlueprint(
+                    builder.BlueprintId))
+            {
+                return MatchCommandRejection.BuilderRequired;
+            }
+
+            if (!_units.TryGetValue(siteEntity, out var site) ||
+                site.Combat.Owner != header.Player)
+            {
+                return MatchCommandRejection.UnknownEntity;
+            }
+
+            if (!site.Combat.IsAlive)
+            {
+                return MatchCommandRejection.EntityNotAlive;
+            }
+
+            if (!_construction.TryGet(siteEntity.Value, out var siteState) ||
+                siteState.Method != ConstructionMethod.DozerWorker)
+            {
+                return MatchCommandRejection.ConstructionRejected;
+            }
+
+            if (_playerFactions != null &&
+                (header.Player.Value >= _playerFactions.Length ||
+                 !FactionId.IsValid(_playerFactions[header.Player.Value])))
+            {
+                return MatchCommandRejection.FactionMismatch;
+            }
+
+            return MatchCommandRejection.None;
+        }
+
+        /// <summary>
+        /// Executes a deferred AssignBuilder at its scheduled tick (audit finding
+        /// 09). Re-runs the static availability gate, then resolves occupancy and
+        /// bindings against the live world: the builder kind is derived on the
+        /// server exactly as in <see cref="ExecuteBuild"/>, the registry's atomic
+        /// operation checks the target before changing anything (same-site repeat
+        /// succeeds even with a full table; A→B reuses the slot; a refusal keeps
+        /// A, activity, movement and attack target), and only an accepted
+        /// assignment re-drives the builder toward the site.
+        /// </summary>
+        private MatchCommandRejection ExecuteAssignBuilder(ScheduledCommand command)
+        {
+            var header = command.Header;
+            var builderEntity = command.AssignBuilder;
+            var siteEntity = command.AssignSite;
+
+            var validation = ValidateAssignBuilderRequest(header, builderEntity, siteEntity);
+            if (validation != MatchCommandRejection.None)
+            {
+                return validation;
+            }
+
+            _units.TryGetValue(builderEntity, out var builder);
+            _construction.TryGet(siteEntity.Value, out var site);
+
+            var kind = IsGlaPlayer(header.Player) ? BuilderKind.Worker : BuilderKind.Dozer;
+            var assignment = _construction.ReassignBuilder(
+                builderEntity.Value, kind, siteEntity.Value);
+            if (assignment != BuilderAssignmentRejection.None)
+            {
+                return MatchCommandRejection.ConstructionRejected;
+            }
+
+            DriveBuilderToSite(builder, site);
+            return MatchCommandRejection.None;
+        }
+
         /// <summary>Maps the production registry's typed rejection for the ack path.</summary>
         private static MatchCommandRejection MapProductionRejection(ProductionRejection rejection)
         {
@@ -3595,6 +3741,8 @@ namespace GlobalFront.Server
             command.RallyPoint = default;
             command.CancelTarget = default;
             command.CancelSlotIndex = 0;
+            command.AssignBuilder = default;
+            command.AssignSite = default;
             if (_commandPoolCount < _commandPool.Length)
             {
                 _commandPool[_commandPoolCount++] = command;
@@ -3677,6 +3825,9 @@ namespace GlobalFront.Server
                     break;
                 case GameCommandType.Cancel:
                     rejection = ExecuteCancel(command);
+                    break;
+                case GameCommandType.AssignBuilder:
+                    rejection = ExecuteAssignBuilder(command);
                     break;
                 default:
                     rejection = MatchCommandRejection.UnsupportedCommandType;

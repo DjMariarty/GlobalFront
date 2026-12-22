@@ -25,6 +25,14 @@ namespace GlobalFront.Server.Transport
         private readonly TransportSessionBinder _binder = new TransportSessionBinder();
         private readonly byte[] _messageBuffer =
             new byte[TransportProtocol.MaxMessageBytes];
+
+        /// <summary>
+        /// Caller-owned decode receiver (audit finding 09): AssignBuilder decodes
+        /// into this instance without allocating. One per transport host, never a
+        /// global mutable; cleared at the start of every decode so fields cannot
+        /// leak between packets.
+        /// </summary>
+        private readonly WireCommand _wireCommand = new WireCommand();
         private ulong _currentDrainTick;
         private struct PendingCommandAck
         {
@@ -658,17 +666,22 @@ namespace GlobalFront.Server.Transport
                 return;
             }
 
+            // Audit finding 09 (2B-1): decode into this host's own receiver so
+            // AssignBuilder decodes without allocating; the receiver is cleared
+            // on every call, so no field leaks between packets.
             if (!CommandWireCodec.TryDecode(
                     transportEvent.Data,
                     header.PayloadOffset,
                     header.PayloadLength,
-                    out var wire,
+                    _wireCommand,
                     out var wireError))
             {
                 _carrier.Metrics.DroppedMalformed++;
                 _ = wireError;
                 return;
             }
+
+            var wire = _wireCommand;
 
             var gate = _sessions.ValidateCommand(binding.Session, wire.Header);
             if (gate != SessionRejection.None)
@@ -682,9 +695,9 @@ namespace GlobalFront.Server.Transport
                 return;
             }
 
-            // Audit finding 03 (P0): the same tactical-pause policy as the six
-            // local ServerHost.TrySession* gates, applied to all seven wire
-            // command branches. An otherwise-valid session is refused before
+            // Audit finding 03 (P0): the same tactical-pause policy as the local
+            // ServerHost.TrySession* gates, applied to all wire command branches
+            // (including AssignBuilder, audit finding 09). An otherwise-valid session is refused before
             // entering MatchServer while the host is paused — no schedule
             // mutation, no sequence consumed. Runs after the session gate so a
             // fake/foreign session keeps its original rejection priority.
@@ -729,6 +742,10 @@ namespace GlobalFront.Server.Transport
         case GameCommandType.Cancel:
             result = _server.TryOrderCancel(
                 wire.Header, wire.SubjectEntity, wire.SlotIndex);
+            break;
+        case GameCommandType.AssignBuilder:
+            result = _server.TryOrderAssignBuilder(
+                wire.Header, wire.SubjectEntity, wire.Target);
             break;
                 default:
                     _carrier.Metrics.DroppedMalformed++;

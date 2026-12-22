@@ -1786,7 +1786,8 @@ namespace GlobalFront.Client.Presentation
 
             _overlayBatcher = new UnitOverlayBatcher(
                 Mathf.Max(UnitOverlayBatcher.DefaultCapacity, _unitCount));
-            _selection = new UnitSelectionController(_binder, _world, _localPlayer);
+            _selection = new UnitSelectionController(
+                _binder, _world, _localPlayer, blueprints: _blueprints);
         }
 
         /// <summary>

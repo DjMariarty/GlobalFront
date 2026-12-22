@@ -173,6 +173,23 @@ namespace GlobalFront.Client.Presentation
             LastKind = command.Kind;
             AttemptedCount++;
 
+            // Audit finding 09: AssignBuilder carries its two ids in Builder and
+            // Target, so it never needs the array the legacy multi-entity kinds
+            // copy their payload into.
+            if (command.Kind == GameCommandType.AssignBuilder)
+            {
+                LastRejection = _channel.TrySubmitAssignBuilder(
+                    command.Header,
+                    command.Builder,
+                    command.Target);
+                if (LastRejection == MatchCommandRejection.None)
+                {
+                    SubmittedCount++;
+                }
+
+                return;
+            }
+
             var entities = new EntityId[command.EntityCount];
             for (var index = 0; index < entities.Length; index++)
             {

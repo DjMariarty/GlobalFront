@@ -88,5 +88,17 @@ namespace GlobalFront.Client
             CommandHeader header,
             EntityId target,
             int slotIndex);
+
+        /// <summary>
+        /// Submits an AssignBuilder (audit finding 09): assign
+        /// <paramref name="builder"/> to the existing construction frame
+        /// <paramref name="site"/>. The backend re-validates ownership, kind and
+        /// liveness at execution; the builder kind is derived from the player's
+        /// faction on the server and never travels on the wire.
+        /// </summary>
+        MatchCommandRejection TrySubmitAssignBuilder(
+            CommandHeader header,
+            EntityId builder,
+            EntityId site);
     }
 }

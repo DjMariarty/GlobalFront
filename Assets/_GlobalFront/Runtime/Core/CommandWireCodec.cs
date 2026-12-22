@@ -36,6 +36,7 @@ namespace GlobalFront.Core.Commands
         public EntityId[] Entities;
         public WorldPointMm Destination;
         public FormationSpec Formation;
+        /// <summary>Attack: the attack target. AssignBuilder: the construction site (never 0).</summary>
         public EntityId Target;
 
         // Step 5.5.2 (v2): the blueprint-era payloads. Only the fields of the
@@ -54,7 +55,8 @@ namespace GlobalFront.Core.Commands
         /// Build: the builder entity (0 = modular/global build). Produce and
         /// SetRally: the factory entity (never 0). Cancel: the entity to
         /// cancel on (never 0) — a construction frame when SlotIndex &lt; 0,
-        /// the owning factory when SlotIndex &gt;= 0 (N-05).
+        /// the owning factory when SlotIndex &gt;= 0 (N-05). AssignBuilder:
+        /// the builder entity (never 0; audit finding 09).
         /// </summary>
         public EntityId SubjectEntity;
 
@@ -93,6 +95,8 @@ namespace GlobalFront.Core.Commands
     /// SetRally: u64 factory | i32 rallyX | i32 rallyZ (Step 5.5.2)
     /// Cancel:  u64 target | i32 slotIndex — slotIndex &lt; 0 = construction
     ///          frame, &gt;= 0 = production queue slot (N-05, ТЗ 6.0-B)
+    /// AssignBuilder: u64 builder | u64 site — both non-zero; builder rides
+    ///          SubjectEntity, site rides Target (audit finding 09, 2B-1)
     /// </code>
     /// </summary>
     public static class CommandWireCodec
@@ -130,6 +134,9 @@ namespace GlobalFront.Core.Commands
 
         /// <summary>Header 15 + target 8 + slot 4 (N-05).</summary>
         public static int GetCancelSize() => HeaderSizeBytes + 8 + 4;
+
+        /// <summary>Header 15 + builder 8 + site 8 (audit finding 09, subpackage 2B-1).</summary>
+        public static int GetAssignBuilderSize() => HeaderSizeBytes + 8 + 8;
 
         public static int EncodeMove(
             byte[] buffer,
@@ -228,6 +235,23 @@ namespace GlobalFront.Core.Commands
         }
 
         /// <summary>
+        /// Audit finding 09 (P1), subpackage 2B-1: assign
+        /// <paramref name="builder"/> to the existing construction frame
+        /// <paramref name="site"/>. Both ids travel non-zero, builder first, site
+        /// second; ownership and kind authority stay inside MatchServer.
+        /// </summary>
+        public static int EncodeAssignBuilder(
+            byte[] buffer,
+            CommandHeader header,
+            EntityId builder,
+            EntityId site)
+        {
+            var offset = WriteHeader(buffer, header);
+            offset = WriteUInt64(buffer, offset, builder.Value);
+            return WriteUInt64(buffer, offset, site.Value);
+        }
+
+        /// <summary>
         /// Decodes and structurally validates a wire command starting at
         /// <paramref name="offset"/> for <paramref name="length"/> bytes.
         /// Structural validation only: gameplay authority (ownership, tick
@@ -264,7 +288,8 @@ namespace GlobalFront.Core.Commands
                 type != GameCommandType.Build &&
                 type != GameCommandType.Produce &&
                 type != GameCommandType.SetRally &&
-                type != GameCommandType.Cancel)
+                type != GameCommandType.Cancel &&
+                type != GameCommandType.AssignBuilder)
             {
                 error = CommandWireError.UnknownCommandType;
                 return false;
@@ -405,6 +430,25 @@ namespace GlobalFront.Core.Commands
                     command.SubjectEntity = new EntityId(cancelTarget);
                     command.SlotIndex = ReadInt32(data, ref offset);
                     break;
+
+                case GameCommandType.AssignBuilder:
+                    if (offset + 16 > end)
+                    {
+                        error = CommandWireError.TruncatedPayload;
+                        return false;
+                    }
+
+                    var assignBuilderEntity = ReadUInt64(data, ref offset);
+                    var assignSiteEntity = ReadUInt64(data, ref offset);
+                    if (assignBuilderEntity == 0 || assignSiteEntity == 0)
+                    {
+                        error = CommandWireError.InvalidEntity;
+                        return false;
+                    }
+
+                    command.SubjectEntity = new EntityId(assignBuilderEntity);
+                    command.Target = new EntityId(assignSiteEntity);
+                    break;
             }
 
             if (offset != end)
@@ -413,6 +457,113 @@ namespace GlobalFront.Core.Commands
                 return false;
             }
 
+            return true;
+        }
+
+        /// <summary>
+        /// Audit finding 09 (P1), subpackage 2B-1: decode into a caller-owned
+        /// <see cref="WireCommand"/> receiver. AssignBuilder (type 11) decodes
+        /// without allocating; every other command type delegates to the legacy
+        /// overload and copies its fields into the receiver (the legacy types
+        /// keep their existing allocation behaviour). The receiver is cleared
+        /// first, so no field from a previous packet can leak into this one —
+        /// and the receiver belongs to the caller (one instance per transport
+        /// host, never a global mutable).
+        /// </summary>
+        public static bool TryDecode(
+            byte[] data,
+            int offset,
+            int length,
+            WireCommand receiver,
+            out CommandWireError error)
+        {
+            if (receiver == null)
+            {
+                throw new ArgumentNullException(nameof(receiver));
+            }
+
+            receiver.Header = default;
+            receiver.Entities = null;
+            receiver.Destination = default;
+            receiver.Formation = default;
+            receiver.Target = default;
+            receiver.Blueprint = default;
+            receiver.GridCellX = 0;
+            receiver.GridCellZ = 0;
+            receiver.SubjectEntity = default;
+            receiver.RallyPoint = default;
+            receiver.SlotIndex = 0;
+            error = CommandWireError.None;
+
+            var end = offset + length;
+            if (data == null || length < HeaderSizeBytes || offset < 0 || end > data.Length)
+            {
+                error = CommandWireError.TooShort;
+                return false;
+            }
+
+            var cursor = offset;
+            var version = data[cursor++];
+            if (version != Version)
+            {
+                error = CommandWireError.BadVersion;
+                return false;
+            }
+
+            var type = (GameCommandType)data[cursor++];
+            if (type != GameCommandType.AssignBuilder)
+            {
+                if (!TryDecode(data, offset, length, out var legacy, out error))
+                {
+                    return false;
+                }
+
+                receiver.Header = legacy.Header;
+                receiver.Entities = legacy.Entities;
+                receiver.Destination = legacy.Destination;
+                receiver.Formation = legacy.Formation;
+                receiver.Target = legacy.Target;
+                receiver.Blueprint = legacy.Blueprint;
+                receiver.GridCellX = legacy.GridCellX;
+                receiver.GridCellZ = legacy.GridCellZ;
+                receiver.SubjectEntity = legacy.SubjectEntity;
+                receiver.RallyPoint = legacy.RallyPoint;
+                receiver.SlotIndex = legacy.SlotIndex;
+                return true;
+            }
+
+            var player = new PlayerId(data[cursor++]);
+            if (!player.IsValid)
+            {
+                error = CommandWireError.InvalidPlayer;
+                return false;
+            }
+
+            var sequence = ReadUInt32(data, ref cursor);
+            var requestedTick = ReadUInt64(data, ref cursor);
+            if (cursor + 16 > end)
+            {
+                error = CommandWireError.TruncatedPayload;
+                return false;
+            }
+
+            var builderEntity = ReadUInt64(data, ref cursor);
+            var siteEntity = ReadUInt64(data, ref cursor);
+            if (builderEntity == 0 || siteEntity == 0)
+            {
+                error = CommandWireError.InvalidEntity;
+                return false;
+            }
+
+            if (cursor != end)
+            {
+                error = CommandWireError.TrailingBytes;
+                return false;
+            }
+
+            receiver.Header = new CommandHeader(player, sequence, requestedTick, type);
+            receiver.SubjectEntity = new EntityId(builderEntity);
+            receiver.Target = new EntityId(siteEntity);
             return true;
         }
 

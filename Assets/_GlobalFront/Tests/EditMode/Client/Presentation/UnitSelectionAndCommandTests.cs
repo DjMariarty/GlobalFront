@@ -2676,6 +2676,16 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 LastEntities = Array.Empty<EntityId>();
                 return MatchCommandRejection.None;
             }
+
+            public MatchCommandRejection TrySubmitAssignBuilder(
+                CommandHeader header,
+                EntityId builder,
+                EntityId site)
+            {
+                LastHeader = header;
+                LastEntities = Array.Empty<EntityId>();
+                return MatchCommandRejection.None;
+            }
         }
     }
 }

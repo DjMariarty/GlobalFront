@@ -20,7 +20,14 @@ namespace GlobalFront.Core.Commands
         /// production queue slot (SlotIndex &gt;= 0) on the wire. Append-only:
         /// the byte travels inside CommandWireCodec v2 headers and CommandAck.
         /// </summary>
-        Cancel = 10
+        Cancel = 10,
+
+        /// <summary>
+        /// Audit finding 09 (P1): assign a builder to an existing construction
+        /// frame. Append-only: the byte travels inside CommandWireCodec v2
+        /// headers.
+        /// </summary>
+        AssignBuilder = 11
     }
 
     public enum CommandValidationResult : byte
@@ -75,7 +82,7 @@ namespace GlobalFront.Core.Commands
             }
 
         if (Type == GameCommandType.None ||
-            (byte)Type > (byte)GameCommandType.Cancel)
+            (byte)Type > (byte)GameCommandType.AssignBuilder)
         {
             return CommandValidationResult.UnknownCommand;
         }

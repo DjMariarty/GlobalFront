@@ -256,4 +256,61 @@ namespace GlobalFront.Client.Catalog
             }
         }
     }
+
+    /// <summary>
+    /// Pre-indexed "has a positive footprint on both axes" table by
+    /// <see cref="BlueprintId.Value"/> for the client's temporary right-click
+    /// frame heuristic (audit finding 09). Built once per controller/catalog,
+    /// never per click.
+    /// </summary>
+    internal static class BlueprintFootprintTable
+    {
+        private static readonly bool[] DefaultPositiveFootprint;
+
+        static BlueprintFootprintTable()
+        {
+            DefaultPositiveFootprint = Build(DefaultBlueprintCatalog.Create());
+        }
+
+        public static void Resolve(IBlueprintCatalog blueprints, out bool[] positiveFootprintByBlueprint)
+        {
+            positiveFootprintByBlueprint = blueprints == null
+                ? DefaultPositiveFootprint
+                : Build(blueprints);
+        }
+
+        private static bool[] Build(IBlueprintCatalog blueprints)
+        {
+            var count = blueprints.Count;
+            if (count <= 0)
+            {
+                return Array.Empty<bool>();
+            }
+
+            var ids = new ushort[count];
+            var copied = blueprints.CopyBlueprintIds(ids);
+            var highestId = 0;
+            for (var index = 0; index < copied; index++)
+            {
+                if (ids[index] > highestId)
+                {
+                    highestId = ids[index];
+                }
+            }
+
+            var table = new bool[highestId + 1];
+            for (var index = 0; index < copied; index++)
+            {
+                var id = ids[index];
+                if (blueprints.TryGet(id, out var definition) &&
+                    definition.FootprintWidthCells > 0 &&
+                    definition.FootprintHeightCells > 0)
+                {
+                    table[id] = true;
+                }
+            }
+
+            return table;
+        }
+    }
 }

@@ -38,6 +38,13 @@ namespace GlobalFront.Core.Structures
 
         public const int CompletedMilli = 1000;
 
+        /// <summary>
+        /// Hit points every construction frame spawns with. One Core constant
+        /// shared by FrameStats and the client's temporary right-click frame
+        /// heuristic.
+        /// </summary>
+        public const int FrameMaximumHealth = 500;
+
         private const int MaxWorkPerTick = 1000;
 
         private readonly BuildingPlacementRegistry _placementRegistry;
@@ -287,6 +294,23 @@ namespace GlobalFront.Core.Structures
             }
 
             return _fsm.Assign(builderEntityId, kind, siteEntityId);
+        }
+
+        /// <summary>
+        /// Assign-or-reassign for the wire AssignBuilder path (audit finding 09).
+        /// A repeated assignment to the builder's current site succeeds even when
+        /// the builder table is full; a move to another site is validated against
+        /// the target before the record changes, so a rejection preserves the
+        /// previous binding and the move reuses the existing slot.
+        /// </summary>
+        public BuilderAssignmentRejection ReassignBuilder(ulong builderEntityId, BuilderKind kind, ulong siteEntityId)
+        {
+            if (IndexOfSite(siteEntityId) < 0)
+            {
+                return BuilderAssignmentRejection.SiteUnknown;
+            }
+
+            return _fsm.AssignOrReassign(builderEntityId, kind, siteEntityId);
         }
 
         /// <summary>

@@ -84,6 +84,93 @@ namespace GlobalFront.Core.Structures
         }
 
         /// <summary>
+        /// Atomic assign-or-reassign for the wire AssignBuilder path (audit finding 09).
+        /// A builder already bound to the same site succeeds without duplicating the
+        /// record — even with a full table. A builder bound to another site moves in
+        /// place: every target-site check (kind compatibility, free slot) runs before
+        /// the record changes, so a refused move leaves the previous binding intact,
+        /// and the move reuses its existing slot when the table is full. An idle
+        /// builder takes a fresh slot only when the table has room.
+        /// </summary>
+        public BuilderAssignmentRejection AssignOrReassign(
+            ulong builderEntityId,
+            BuilderKind kind,
+            ulong siteEntityId)
+        {
+            if (builderEntityId == 0)
+            {
+                return BuilderAssignmentRejection.BuilderUnknown;
+            }
+
+            if (siteEntityId == 0)
+            {
+                return BuilderAssignmentRejection.SiteUnknown;
+            }
+
+            int builderIndex = -1;
+            for (int i = 0; i < _count; i++)
+            {
+                if (_records[i].EntityId == builderEntityId)
+                {
+                    builderIndex = i;
+                    break;
+                }
+            }
+
+            if (builderIndex >= 0 && _records[builderIndex].SiteEntityId == siteEntityId)
+            {
+                return _records[builderIndex].Kind == kind
+                    ? BuilderAssignmentRejection.None
+                    : BuilderAssignmentRejection.BuilderKindMismatch;
+            }
+
+            int siteBuilderCount = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                if (i == builderIndex)
+                {
+                    continue;
+                }
+
+                if (_records[i].SiteEntityId == siteEntityId)
+                {
+                    siteBuilderCount++;
+                    if (_records[i].Kind != kind)
+                    {
+                        return BuilderAssignmentRejection.BuilderKindMismatch;
+                    }
+                }
+            }
+
+            if (kind == BuilderKind.Dozer && siteBuilderCount >= 1)
+            {
+                return BuilderAssignmentRejection.SiteBuilderLimitReached;
+            }
+
+            if (kind == BuilderKind.Worker && siteBuilderCount >= ConstructionRegistry.MaxGlaWorkers)
+            {
+                return BuilderAssignmentRejection.SiteBuilderLimitReached;
+            }
+
+            if (builderIndex >= 0)
+            {
+                _records[builderIndex] = new BuilderRecord(
+                    builderEntityId, kind, BuilderActivity.MovingToSite, siteEntityId);
+                return BuilderAssignmentRejection.None;
+            }
+
+            if (_count >= MaxBuilders)
+            {
+                return BuilderAssignmentRejection.BuilderTableFull;
+            }
+
+            _records[_count] = new BuilderRecord(
+                builderEntityId, kind, BuilderActivity.MovingToSite, siteEntityId);
+            _count++;
+            return BuilderAssignmentRejection.None;
+        }
+
+        /// <summary>
         /// Releases a builder (recall, new orders, cancel). The builder leaves the
         /// table and becomes <see cref="BuilderActivity.Idle"/>.
         /// </summary>

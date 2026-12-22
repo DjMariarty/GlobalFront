@@ -4333,6 +4333,11 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                 CommandHeader header,
                 EntityId target,
                 int slotIndex) => Rejection;
+
+            public MatchCommandRejection TrySubmitAssignBuilder(
+                CommandHeader header,
+                EntityId builder,
+                EntityId site) => Rejection;
         }
 
         /// <summary>

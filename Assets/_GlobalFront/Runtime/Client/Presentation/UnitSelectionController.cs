@@ -1,10 +1,12 @@
 using System;
+using GlobalFront.Client.Catalog;
 using GlobalFront.Client.Replication;
 using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Simulation;
+using GlobalFront.Core.Structures;
 using UnityEngine;
 using EntityId = GlobalFront.Core.Model.EntityId;
 
@@ -120,6 +122,13 @@ namespace GlobalFront.Client.Presentation
         private readonly UnitViewBinder _binder;
         private readonly ClientReplicationWorld _world;
 
+        /// <summary>
+        /// Blueprint ids with a positive footprint on both axes, pre-indexed once
+        /// at construction for the temporary right-click frame heuristic (audit
+        /// finding 09) — never rebuilt per click.
+        /// </summary>
+        private readonly bool[] _positiveFootprintByBlueprint;
+
         /// <summary>Selected entities, ascending by value; <see cref="_selectedSlots"/> is parallel.</summary>
         private readonly ulong[] _selectedEntities;
 
@@ -169,7 +178,8 @@ namespace GlobalFront.Client.Presentation
             UnitViewBinder binder,
             ClientReplicationWorld world,
             PlayerId localPlayer,
-            int capacity = 0)
+            int capacity = 0,
+            IBlueprintCatalog blueprints = null)
         {
             if (binder == null)
             {
@@ -185,6 +195,7 @@ namespace GlobalFront.Client.Presentation
             _world = world;
             LocalPlayerId = localPlayer;
             _observedResetCount = world.ResetCount;
+            BlueprintFootprintTable.Resolve(blueprints, out _positiveFootprintByBlueprint);
 
             // A selection can never hold more entries than there are slots to bind,
             // so the binder's own walk length is both the default and the hard ceiling.
@@ -916,6 +927,17 @@ namespace GlobalFront.Client.Presentation
                 return Emit(GameCommandType.Attack, default, target, requestedTick, sink);
             }
 
+            // Audit finding 09 (P1), subproject 2B-1: a right-click on an own
+            // building-like target within the frame health range assigns every
+            // selected living builder to it instead of moving. The check is a
+            // temporary heuristic (see IsOwnFrameCandidate) and never falls back
+            // to Move once a matching target named at least one builder.
+            if (target.IsValid && IsOwnFrameCandidate(targetSlot) &&
+                EmitAssignBuilder(target, requestedTick, sink))
+            {
+                return true;
+            }
+
             if (!projector.TryGetGroundPoint(screenPixels, out var ground) ||
                 !UnitPickMath.TryToMillimetrePoint(ground, out var destination))
             {
@@ -923,6 +945,74 @@ namespace GlobalFront.Client.Presentation
             }
 
             return Emit(GameCommandType.Move, destination, default, requestedTick, sink);
+        }
+
+        /// <summary>
+        /// Temporary client heuristic for audit finding 09: an own live building
+        /// with a positive footprint on both axes whose health sits in
+        /// [1, <see cref="ConstructionRegistry.FrameMaximumHealth"/>]. It
+        /// deliberately does not compare health against the blueprint maximum, so
+        /// a completed row whose maximum is also 500 (GLA 317) or a damaged
+        /// building at or below 500 can produce an extra attempt; the server
+        /// refuses those without mutating the world.
+        /// </summary>
+        private bool IsOwnFrameCandidate(int slot)
+        {
+            if (!_world.TryGetSlotState(slot, out var state))
+            {
+                return false;
+            }
+
+            if (!state.IsLive ||
+                state.Owner != LocalPlayerId ||
+                state.Health < 1 ||
+                state.Health > ConstructionRegistry.FrameMaximumHealth)
+            {
+                return false;
+            }
+
+            var blueprint = state.Blueprint.Value;
+            return blueprint < _positiveFootprintByBlueprint.Length &&
+                   _positiveFootprintByBlueprint[blueprint];
+        }
+
+        /// <summary>
+        /// Issues one AssignBuilder per own living selected builder, in the
+        /// selection's canonical ascending order, each with its own sequence.
+        /// Other units of a mixed selection keep their existing orders (no Move is
+        /// emitted). Returns false when the selection holds no living own builder,
+        /// which lets the caller fall back to the ordinary Move.
+        /// </summary>
+        private bool EmitAssignBuilder(EntityId site, ulong requestedTick, IUnitCommandSink sink)
+        {
+            var issued = false;
+            for (var index = 0; index < _selectedCount; index++)
+            {
+                var slot = _selectedSlots[index];
+                if (!_world.TryGetSlotState(slot, out var state) ||
+                    !state.IsLive ||
+                    state.Health <= 0 ||
+                    state.Owner != LocalPlayerId ||
+                    state.Entity.Value != _selectedEntities[index] ||
+                    !FactionRosterCompletenessValidator.IsBuilderBlueprint(state.Blueprint.Value))
+                {
+                    continue;
+                }
+
+                var header = new CommandHeader(
+                    LocalPlayerId, NextCommandSequence(), requestedTick, GameCommandType.AssignBuilder);
+                sink.Submit(new IssuedCommand(
+                    header,
+                    Array.Empty<EntityId>(),
+                    0,
+                    default,
+                    site,
+                    default,
+                    builder: new EntityId(_selectedEntities[index])));
+                issued = true;
+            }
+
+            return issued;
         }
 
         /// <summary>

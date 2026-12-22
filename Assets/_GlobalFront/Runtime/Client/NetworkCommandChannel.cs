@@ -173,6 +173,27 @@ namespace GlobalFront.Client
                 : MatchCommandRejection.SessionRejected;
         }
 
+        public MatchCommandRejection TrySubmitAssignBuilder(
+            CommandHeader header,
+            EntityId builder,
+            EntityId site)
+        {
+            if (_endpoint.State != ClientTransportState.Established)
+            {
+                return MatchCommandRejection.SessionRejected;
+            }
+
+            if (!builder.IsValid || !site.IsValid)
+            {
+                return MatchCommandRejection.InvalidPayload;
+            }
+
+            var length = CommandWireCodec.EncodeAssignBuilder(_encodeBuffer, header, builder, site);
+            return _endpoint.TrySendCommand(_encodeBuffer, length)
+                ? MatchCommandRejection.None
+                : MatchCommandRejection.SessionRejected;
+        }
+
         private void OnCommandAck(CommandAckPayload ack) => CommandResultReceived?.Invoke(ack);
 
         private static int SimulationConstantsMaxEntities() =>

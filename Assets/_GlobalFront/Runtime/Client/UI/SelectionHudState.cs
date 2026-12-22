@@ -441,6 +441,7 @@ namespace GlobalFront.Client.UI
             "Ability",      // UseAbility (8)
             "Set rally",    // SetRally (9)
             "Cancel",       // Cancel (10)
+            "Assign builder", // AssignBuilder (11)
         };
 
         private static readonly string[] RejectionNames =

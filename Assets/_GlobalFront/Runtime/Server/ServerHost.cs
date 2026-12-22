@@ -936,6 +936,39 @@ namespace GlobalFront.Server
         }
 
         /// <summary>
+        /// Session-gated AssignBuilder submission (audit finding 09, subpackage
+        /// 2B-1). See <see cref="TrySessionBuild"/>: the session gate runs first,
+        /// then the tactical-pause policy (MatchNotRunning), then the unchanged
+        /// <see cref="MatchServer.TryOrderAssignBuilder"/>.
+        /// </summary>
+        public SessionCommandResult TrySessionAssignBuilder(
+            SessionId session,
+            CommandHeader header,
+            EntityId builder,
+            EntityId site)
+        {
+            var rejection = _sessions.ValidateCommand(session, header);
+            if (rejection != SessionRejection.None)
+            {
+                return SessionCommandResult.Rejected(rejection);
+            }
+
+            // Audit finding 03 policy preserved: a tactical pause refuses an
+            // otherwise-valid session's command BEFORE it enters MatchServer —
+            // no schedule mutation and no sequence consumed. The local channel
+            // collapses this session refusal to MatchCommandRejection.SessionRejected.
+            // The check sits after the session gate so a fake/foreign session
+            // keeps its original rejection priority.
+            if (IsPaused)
+            {
+                return SessionCommandResult.Rejected(SessionRejection.MatchNotRunning);
+            }
+
+            return SessionCommandResult.FromMatch(
+                _server.TryOrderAssignBuilder(header, builder, site));
+        }
+
+        /// <summary>
         /// Deterministically executes exactly one authoritative tick in
         /// manual driver mode, running the two-phase host lifecycle. Returns
         /// false when the driver is in real-time mode, where the schedule is
