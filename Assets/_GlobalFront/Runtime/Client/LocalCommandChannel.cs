@@ -23,7 +23,7 @@ namespace GlobalFront.Client
     /// adapter that translates the <see cref="ICommandChannel"/> contract
     /// into <see cref="LocalMatchHost"/> method calls.
     /// </summary>
-    public sealed class LocalCommandChannel : ICommandChannel
+    public sealed class LocalCommandChannel : ICommandChannel, ICommandChannelDiagnostics
     {
         private readonly LocalMatchHost _host;
         private readonly SessionId _session;
@@ -56,6 +56,9 @@ namespace GlobalFront.Client
 
         /// <summary>Server-issued session this channel submits as.</summary>
         public SessionId Session => _session;
+
+        /// <summary>Exact session-gate reason of the last refusal, preserved for the HUD.</summary>
+        public SessionRejection LastSessionRejection { get; private set; }
 
         /// <inheritdoc/>
         public MatchCommandRejection TrySubmitMove(
@@ -114,9 +117,12 @@ namespace GlobalFront.Client
         /// <see cref="MatchCommandRejection.SessionRejected"/>; otherwise the
         /// unchanged MatchServer verdict is returned.
         /// </summary>
-        private static MatchCommandRejection ToRejection(SessionCommandResult result) =>
-            result.Session != SessionRejection.None
+        private MatchCommandRejection ToRejection(SessionCommandResult result)
+        {
+            LastSessionRejection = result.Session;
+            return result.Session != SessionRejection.None
                 ? MatchCommandRejection.SessionRejected
                 : result.Command;
+        }
     }
 }

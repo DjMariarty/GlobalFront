@@ -81,6 +81,9 @@ namespace GlobalFront.Client.UI
 
         private GameObject _constructionGroup;
         private Button _cancelConstructionButton;
+        private Text _constructionProgressLabel;
+        private Image _constructionProgressFill;
+        private RectTransform _constructionProgressFillRect;
 
         private IBlueprintCatalog _catalog;
         private UnitSelectionController _sequences;
@@ -99,6 +102,9 @@ namespace GlobalFront.Client.UI
         private string _cachedHeadName;
         private string _cachedCount;
         private float _cachedFill = -1f;
+        private string _cachedConstructionProgress;
+        private float _cachedConstructionFill = -1f;
+        private int _constructionProgressMilli;
         private MenuMode _mode = MenuMode.Hidden;
 
         /// <summary>Tick the next issued command asks for; assigned by the loop owner
@@ -142,6 +148,15 @@ namespace GlobalFront.Client.UI
 
         /// <summary>The construction-mode cancel button, for tests.</summary>
         public Button CancelConstructionButton => _cancelConstructionButton;
+
+        /// <summary>Construction-mode progress readout (per-mille of the last accepted snapshot).</summary>
+        public Text ConstructionProgressLabel => _constructionProgressLabel;
+
+        /// <summary>Construction-mode progress bar fill for the last accepted snapshot.</summary>
+        public Image ConstructionProgressFill => _constructionProgressFill;
+
+        /// <summary>Exact per-mille progress currently shown in Construction mode.</summary>
+        public int ConstructionProgressMilli => _constructionProgressMilli;
 
         /// <summary>The queue head's label, for tests.</summary>
         public Text HeadLabel => _headLabel;
@@ -254,16 +269,20 @@ namespace GlobalFront.Client.UI
         }
 
         /// <summary>
-        /// One presentation frame of the menu. Classifies the selected unit —
-        /// completed factory/barracks → production mode, building frame →
-        /// construction mode, anything else → hidden — and refreshes only what
-        /// changed. A steady frame writes nothing.
+        /// One presentation frame of the menu. Takes the explicit unified
+        /// building status (<see cref="OwnedBuildingStateSource"/>) instead of
+        /// inferring a frame from health: Construction → cancel + exact
+        /// per-mille progress from the last accepted private snapshot,
+        /// Operational factory/barracks → production mode, anything Unknown,
+        /// destroyed/absent or non-production → hidden. Refreshes only what
+        /// changed; a steady frame writes nothing.
         /// </summary>
         public void Sync(
             bool show,
             EntityId selected,
             BlueprintId blueprint,
-            int health,
+            OwnedBuildingStatus status,
+            int progressMilli,
             int credits,
             bool hasDigest,
             PlayerQueueDigestEntry digest)
@@ -279,23 +298,31 @@ namespace GlobalFront.Client.UI
                 return;
             }
 
+            var isBuilding = definition.FootprintWidthCells > 0 && definition.FootprintHeightCells > 0;
+            var isProductionBuilding =
+                FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(blueprint.Value);
+
+            if (!isBuilding ||
+                status == OwnedBuildingStatus.Unknown ||
+                status == OwnedBuildingStatus.DestroyedOrAbsent)
+            {
+                SetMode(MenuMode.Hidden);
+                return;
+            }
+
             // The click handlers mint commands for whoever is selected right now —
             // both modes, so the assignment happens before the mode branches, not
             // inside the production one.
             _activeSelected = selected;
 
-            var isBuilding = definition.FootprintWidthCells > 0 && definition.FootprintHeightCells > 0;
-            var isFrame = isBuilding && health < definition.Stats.MaximumHealth;
-            var isProductionBuilding =
-                FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(blueprint.Value);
-
-            if (isFrame)
+            if (status == OwnedBuildingStatus.Construction)
             {
                 SetMode(MenuMode.Construction);
+                SyncConstructionProgress(progressMilli);
                 return;
             }
 
-            if (!isProductionBuilding)
+            if (!isProductionBuilding || status != OwnedBuildingStatus.Operational)
             {
                 SetMode(MenuMode.Hidden);
                 return;
@@ -353,6 +380,9 @@ namespace GlobalFront.Client.UI
 
             _cancelQueueButton = null;
             _cancelConstructionButton = null;
+            _constructionProgressLabel = null;
+            _constructionProgressFill = null;
+            _constructionProgressFillRect = null;
             _headLabel = null;
             _countLabel = null;
             _progressFill = null;
@@ -364,6 +394,9 @@ namespace GlobalFront.Client.UI
             _cachedHeadName = null;
             _cachedCount = null;
             _cachedFill = -1f;
+            _cachedConstructionProgress = null;
+            _cachedConstructionFill = -1f;
+            _constructionProgressMilli = 0;
 
             if (_canvasObject != null)
             {
@@ -406,6 +439,39 @@ namespace GlobalFront.Client.UI
             }
 
             return false;
+        }
+
+        private void SyncConstructionProgress(int progressMilli)
+        {
+            var clamped = progressMilli < 0
+                ? 0
+                : (progressMilli > PlayerStateSyncCodec.MaxActiveProgressMilli
+                    ? PlayerStateSyncCodec.MaxActiveProgressMilli
+                    : progressMilli);
+            _constructionProgressMilli = clamped;
+            var fill = clamped / 1000f;
+            if (_constructionProgressFill != null &&
+                !Mathf.Approximately(_cachedConstructionFill, fill))
+            {
+                _cachedConstructionFill = fill;
+                // Audit followup 3A P2: a sprite-less Image renders as a plain
+                // rectangle and ignores fillAmount geometry, so the visible
+                // width comes from anchorMax.x with zero offsets. fillAmount is
+                // still mirrored for the existing property contract.
+                _constructionProgressFill.fillAmount = fill;
+                if (_constructionProgressFillRect != null)
+                {
+                    _constructionProgressFillRect.anchorMax = new Vector2(fill, 1f);
+                }
+            }
+
+            var text = HudStringTable.Progress(clamped);
+            if (_constructionProgressLabel != null &&
+                !ReferenceEquals(_cachedConstructionProgress, text))
+            {
+                _cachedConstructionProgress = text;
+                _constructionProgressLabel.text = text;
+            }
         }
 
         private void SetMode(MenuMode mode)
@@ -703,10 +769,44 @@ namespace GlobalFront.Client.UI
             cancelButtonRect.anchorMin = new Vector2(0f, 0f);
             cancelButtonRect.anchorMax = new Vector2(0f, 0f);
             cancelButtonRect.pivot = new Vector2(0f, 0f);
-            cancelButtonRect.anchoredPosition = new Vector2(4f, 4f);
-            cancelButtonRect.sizeDelta = new Vector2(PanelWidthPixels - 8f, ButtonHeightPixels);
+            cancelButtonRect.anchoredPosition = new Vector2(4f, 12f);
+            cancelButtonRect.sizeDelta = new Vector2(166f, 28f);
             cancelButtonObject.onClick.AddListener(OnCancelConstructionClicked);
             _cancelConstructionButton = cancelButtonObject;
+
+            var progressBack = new GameObject("ConstructionProgressBack", typeof(RectTransform));
+            progressBack.transform.SetParent(groupRect.transform, false);
+            progressBack.layer = groupRect.gameObject.layer;
+            var backImage = progressBack.AddComponent<Image>();
+            backImage.color = ProgressBackColor;
+            backImage.raycastTarget = false;
+            var backRect = progressBack.transform as RectTransform;
+            backRect.anchorMin = new Vector2(0f, 0f);
+            backRect.anchorMax = new Vector2(0f, 0f);
+            backRect.pivot = new Vector2(0f, 0f);
+            backRect.anchoredPosition = new Vector2(176f, 14f);
+            backRect.sizeDelta = new Vector2(108f, 6f);
+            backRect.localScale = Vector3.one;
+
+            var fillObject = new GameObject("ConstructionProgressFill", typeof(RectTransform));
+            fillObject.transform.SetParent(backRect, false);
+            fillObject.layer = progressBack.layer;
+            _constructionProgressFill = fillObject.AddComponent<Image>();
+            _constructionProgressFill.color = ProgressFillColor;
+            _constructionProgressFill.raycastTarget = false;
+            _constructionProgressFill.fillMethod = Image.FillMethod.Horizontal;
+            _constructionProgressFill.fillAmount = 0f;
+            var fillRect = fillObject.transform as RectTransform;
+            fillRect.anchorMin = new Vector2(0f, 0f);
+            fillRect.anchorMax = new Vector2(0f, 1f);
+            fillRect.offsetMin = Vector2.zero;
+            fillRect.offsetMax = Vector2.zero;
+            _constructionProgressFillRect = fillRect;
+
+            _constructionProgressLabel = CreateChildText(
+                groupRect.transform, "ConstructionProgressLabel", new Rect(176f, 24f, 108f, 12f), 10);
+            _constructionProgressLabel.alignment = TextAnchor.MiddleRight;
+            _constructionProgressLabel.text = HudStringTable.Progress(0);
         }
 
         private Button CreateChildButton(Transform parent, string name, Color color, string label, int fontSize)

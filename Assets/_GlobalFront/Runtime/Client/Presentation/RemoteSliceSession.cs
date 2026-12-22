@@ -44,7 +44,7 @@ namespace GlobalFront.Client
         private readonly Action<SessionSecret32> _onSecretReceived;
         private readonly Action<ReconnectResponse> _onReconnectResponse;
         private readonly Action _onReadyToResume;
-        private readonly Action<PlayerStateSyncPayload, int> _onPlayerStateSync;
+        private readonly Action<PlayerStateSyncPayload, int, int> _onPlayerStateSync;
 
         private double _smoothedRttMs;
         private int _rttSampleCount;
@@ -264,6 +264,10 @@ namespace GlobalFront.Client
             Endpoint.PlayerStateSyncReceived -= _onPlayerStateSync;
             ReconnectCoordinator.ReadyToResume -= _onReadyToResume;
 
+            // Symmetric release of the command layer: this raises SessionLost
+            // so any still-subscribed sink closes pending attempts as Unknown,
+            // then detaches the channel from the endpoint's ack/loss events.
+            CommandChannel.Dispose();
             ReconnectCoordinator.Dispose();
             Endpoint.GracefulDisconnect();
             _carrier.Dispose();
@@ -271,6 +275,7 @@ namespace GlobalFront.Client
 
         private void OnAttached()
         {
+            _bridge.ClearPlayerState();
             if (Endpoint.Secret != default && Endpoint.Player.IsValid)
             {
                 var secret = Endpoint.Secret;
@@ -289,6 +294,7 @@ namespace GlobalFront.Client
             _lastCountdownPumpMs = 0;
             _hasReconnectAttempt = false;
             ReconnectAttemptCount = 0;
+            _bridge.ClearPlayerState();
             // Rare event only (not steady-state): the allocator may run here.
             var liteDetail = (_carrier is LiteNetLibCarrier liteCar && liteCar.LastDisconnectReason != null)
                 ? liteCar.LastDisconnectReason
@@ -306,6 +312,7 @@ namespace GlobalFront.Client
             _lastCountdownPumpMs = 0;
             _hasReconnectAttempt = false;
             ReconnectAttemptCount = 0;
+            _bridge.ClearPlayerState();
             UnityEngine.Debug.Log($"[GlobalFront] session terminated: reason={reason}");
             ReconnectCoordinator.OnSessionTerminated(reason);
             Disconnected?.Invoke(reason);
@@ -348,6 +355,10 @@ namespace GlobalFront.Client
             ReconnectCoordinator.OnReconnectResponse(in response);
             if (response.Result == ReconnectResult.Accepted)
             {
+                // Old-session private state must never survive into the
+                // reattached session: the server pushes a fresh snapshot right
+                // after the reconnect response, even while paused.
+                _bridge.ClearPlayerState();
                 _bridge.PrepareForResync(response.ActiveKeyframeSeq);
             }
         }
@@ -404,12 +415,14 @@ namespace GlobalFront.Client
 
         private void OnDenied(ConnectDenyReason reason)
         {
+            _bridge.ClearPlayerState();
             Disconnected?.Invoke(TransportDisconnectReason.Rejected);
         }
 
-        private void OnPlayerStateSync(PlayerStateSyncPayload payload, int digestCount)
+        private void OnPlayerStateSync(
+            PlayerStateSyncPayload payload, int digestCount, int constructionCount)
         {
-            _bridge.HandlePlayerStateSync(Endpoint, payload, digestCount);
+            _bridge.HandlePlayerStateSync(Endpoint, payload, digestCount, constructionCount);
         }
 
         private void OnPongReceived(long originalTimestamp)

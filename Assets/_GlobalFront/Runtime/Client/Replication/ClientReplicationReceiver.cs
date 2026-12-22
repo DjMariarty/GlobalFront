@@ -241,6 +241,7 @@ namespace GlobalFront.Client.Replication
             }
 
             _world.Reset();
+            _world.ObservationTick = tick;
             WorldPartiallyApplied = false;
             _consecutiveChecksumMismatches = 0;
 
@@ -357,6 +358,7 @@ namespace GlobalFront.Client.Replication
                 return ClientReplicationOutcome.IncompleteMultipart;
             }
 
+            _world.ObservationTick = header.Tick;
             var removes = removeSink.Slice(0, header.RemoveCount);
             var applyRemovesFirst = false;
             if (!_world.HasCapacityFor(header.AddCount))

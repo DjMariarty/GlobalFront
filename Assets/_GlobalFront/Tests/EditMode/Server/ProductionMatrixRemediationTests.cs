@@ -1,3 +1,4 @@
+using GlobalFront.Client.Presentation;
 using GlobalFront.Client.UI;
 using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
@@ -524,8 +525,8 @@ namespace GlobalFront.Tests.EditMode.Server
 
                     menu.Sync(
                         show: true, selected: new EntityId(10), blueprint: producerDef.Id,
-                        health: producerDef.Stats.MaximumHealth, credits: 1_000_000,
-                        hasDigest: false, digest: default);
+                        status: OwnedBuildingStatus.Operational, progressMilli: 0,
+                        credits: 1_000_000, hasDigest: false, digest: default);
                     Assert.That(menu.CurrentMode, Is.EqualTo(ProductionMenuPresenter.MenuMode.Production),
                         $"producer {producerId} must raise the production menu");
                     Assert.That(menu.EntryCount, Is.GreaterThan(0),

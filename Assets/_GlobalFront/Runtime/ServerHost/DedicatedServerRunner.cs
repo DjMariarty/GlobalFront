@@ -388,6 +388,14 @@ namespace GlobalFront.DedicatedServer
             _transportHost.Pump(nowMs, _host.SessionGraceClock);
             TryStartMatchWhenReady();
             _host.AdvanceRealTime(elapsedSeconds);
+
+            // Audit followup 3A P1: tactical pause stops TickCompleted, so a
+            // failed private snapshot would never retry. Pump only dirty
+            // tracks at a bounded cadence without advancing a single tick.
+            if (_host.IsPaused && _stateSyncEmitter != null)
+            {
+                _stateSyncEmitter.RetryFailedSends(nowMs);
+            }
         }
 
         /// <summary>
@@ -406,6 +414,7 @@ namespace GlobalFront.DedicatedServer
             if (_stateSyncEmitter != null && _host != null)
             {
                 _host.TickCompleted -= _stateSyncEmitter.OnTickCompleted;
+                _stateSyncEmitter.Dispose();
             }
 
             _stateSyncEmitter = null;

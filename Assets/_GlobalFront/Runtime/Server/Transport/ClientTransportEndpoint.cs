@@ -57,6 +57,8 @@ namespace GlobalFront.Server.Transport
         /// </summary>
         private readonly PlayerQueueDigestEntry[] _playerStateSyncDigest =
             new PlayerQueueDigestEntry[PlayerStateSyncCodec.MaxQueueDigestEntries];
+        private readonly PlayerConstructionDigestEntry[] _playerStateSyncConstructions =
+            new PlayerConstructionDigestEntry[PlayerStateSyncCodec.MaxConstructionEntries];
 
         private int _snapshotBufferIndex;
         private int _connectionId;
@@ -140,13 +142,16 @@ namespace GlobalFront.Server.Transport
         public event Action<long> PongReceived;
 
         /// <summary>
-        /// M2 remediation (P1-03): the owner's private economy digest (opcode
-        /// 15) — credits, power grid and production queue heads, emitted
-        /// strictly to this session. <paramref name="digestCount"/> entries
-        /// are readable through <see cref="GetPlayerStateSyncDigest"/> until
-        /// the next PlayerStateSync arrives on this endpoint.
+        /// M2 remediation (P1-03) + audit subpackage 3A: the owner's private
+        /// state (opcode 15 v2) — credits, power grid, full production queue
+        /// digest and active construction records, emitted strictly to this
+        /// session. <paramref name="digestCount"/> queue entries and
+        /// <paramref name="constructionCount"/> construction entries are
+        /// readable through <see cref="GetPlayerStateSyncDigest"/> and
+        /// <see cref="GetPlayerStateSyncConstruction"/> until the next
+        /// PlayerStateSync arrives on this endpoint.
         /// </summary>
-        public event Action<PlayerStateSyncPayload, int> PlayerStateSyncReceived;
+        public event Action<PlayerStateSyncPayload, int, int> PlayerStateSyncReceived;
 
         /// <summary>
         /// M2 remediation (P1-03): digest entry <paramref name="index"/> of
@@ -154,6 +159,10 @@ namespace GlobalFront.Server.Transport
         /// </summary>
         public PlayerQueueDigestEntry GetPlayerStateSyncDigest(int index) =>
             _playerStateSyncDigest[index];
+
+        /// <summary>Construction entry <paramref name="index"/> of the last decoded v2 PlayerStateSync.</summary>
+        public PlayerConstructionDigestEntry GetPlayerStateSyncConstruction(int index) =>
+            _playerStateSyncConstructions[index];
 
         public INetworkCarrier Carrier => _carrier;
 
@@ -558,6 +567,16 @@ namespace GlobalFront.Server.Transport
                     return;
 
                 case TransportMessageType.CommandAck:
+                    // Audit followup 3A P1: an asynchronous answer must belong
+                    // to this established attachment and current session token.
+                    // A zero or mismatched token is dropped before publication
+                    // so neither pending attempts nor HUD counters move.
+                    if (!IsBoundIncoming(header))
+                    {
+                        _carrier.Metrics.DroppedMalformed++;
+                        return;
+                    }
+
                     if (MessageCodec.TryDecodeCommandAck(
                             transportEvent.Data,
                             header.PayloadOffset,
@@ -617,6 +636,16 @@ namespace GlobalFront.Server.Transport
                     return;
 
                 case TransportMessageType.PlayerStateSync:
+                    // Audit followup 3A P1: private state is accepted only on
+                    // an established attachment carrying the current non-zero
+                    // session token. Stale/foreign-token packets never reach
+                    // the bridge or overwrite previously published data.
+                    if (!IsBoundIncoming(header))
+                    {
+                        _carrier.Metrics.DroppedMalformed++;
+                        return;
+                    }
+
                     // M2 remediation (P1-03): the owner's private economy
                     // digest. Decodes into the preallocated sink and raises;
                     // anything malformed is dropped and counted — the client
@@ -625,12 +654,16 @@ namespace GlobalFront.Server.Transport
                             transportEvent.Data.AsSpan(
                                 header.PayloadOffset, header.PayloadLength),
                             _playerStateSyncDigest,
+                            _playerStateSyncConstructions,
                             out var digestCount,
+                            out var constructionCount,
                             out var syncPayload,
                             out _) &&
-                        digestCount >= 0)
+                        digestCount >= 0 &&
+                        constructionCount >= 0)
                     {
-                        PlayerStateSyncReceived?.Invoke(syncPayload, digestCount);
+                        PlayerStateSyncReceived?.Invoke(
+                            syncPayload, digestCount, constructionCount);
                     }
                     else
                     {
@@ -643,6 +676,13 @@ namespace GlobalFront.Server.Transport
                     _carrier.Metrics.DroppedMalformed++;
                     return;
             }
+        }
+
+        private bool IsBoundIncoming(in TransportMessageHeader header)
+        {
+            return State == ClientTransportState.Established &&
+                   Token != 0 &&
+                   header.SessionToken == Token;
         }
     }
 }

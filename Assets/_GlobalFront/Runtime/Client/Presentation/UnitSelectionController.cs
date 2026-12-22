@@ -213,6 +213,15 @@ namespace GlobalFront.Client.Presentation
         public PlayerId LocalPlayerId { get; set; }
 
         /// <summary>
+        /// Unified owned-building status source (audit subpackage 3A), shared
+        /// with <see cref="GlobalFront.Client.UI.ProductionMenuPresenter"/>
+        /// and keyed by the real owner EntityId. Right-click never infers a
+        /// frame from <c>FrameMaximumHealth</c>; a null source fails closed as
+        /// Unknown for builder clicks on own buildings.
+        /// </summary>
+        public OwnedBuildingStateSource BuildingStates { get; set; }
+
+        /// <summary>
         /// Drag distance in pixels that turns a click into a marquee. A non-finite or
         /// negative value falls back to the default rather than throwing: this is set
         /// from options screen data, and a poisoned field must not take selection down
@@ -927,15 +936,47 @@ namespace GlobalFront.Client.Presentation
                 return Emit(GameCommandType.Attack, default, target, requestedTick, sink);
             }
 
-            // Audit finding 09 (P1), subproject 2B-1: a right-click on an own
-            // building-like target within the frame health range assigns every
-            // selected living builder to it instead of moving. The check is a
-            // temporary heuristic (see IsOwnFrameCandidate) and never falls back
-            // to Move once a matching target named at least one builder.
-            if (target.IsValid && IsOwnFrameCandidate(targetSlot) &&
-                EmitAssignBuilder(target, requestedTick, sink))
+            // Audit finding 09 (P1) + audit subpackage 3A: own-building status
+            // comes from the unified explicit source keyed by the real EntityId
+            // — never from health versus FrameMaximumHealth.
+            if (target.IsValid && IsBuildingBlueprint(targetSlot) &&
+                _world.TryGetSlotState(targetSlot, out var targetState) &&
+                targetState.Owner == LocalPlayerId)
             {
-                return true;
+                var info = BuildingStates != null
+                    ? BuildingStates.Resolve(target)
+                    : default;
+                var status = BuildingStates != null
+                    ? info.Status
+                    : OwnedBuildingStatus.Unknown;
+
+                switch (status)
+                {
+                    case OwnedBuildingStatus.Construction:
+                        if (EmitAssignBuilder(target, requestedTick, sink))
+                        {
+                            return true;
+                        }
+
+                        break;
+                    case OwnedBuildingStatus.Unknown:
+                        // Status-dependent actions are hidden for Unknown; a
+                        // builder click on an unconfirmed own building sends
+                        // neither AssignBuilder nor a fallback Move.
+                        if (HasLivingOwnBuilderSelected())
+                        {
+                            return false;
+                        }
+
+                        break;
+                    case OwnedBuildingStatus.DestroyedOrAbsent:
+                        // Dead (HP ≤ 0) own building: no owner action is valid.
+                        return false;
+                    case OwnedBuildingStatus.Operational:
+                        // Confirmed completed building: ordinary right-click
+                        // behaviour (Move) even when builders are selected.
+                        break;
+                }
             }
 
             if (!projector.TryGetGroundPoint(screenPixels, out var ground) ||
@@ -947,26 +988,9 @@ namespace GlobalFront.Client.Presentation
             return Emit(GameCommandType.Move, destination, default, requestedTick, sink);
         }
 
-        /// <summary>
-        /// Temporary client heuristic for audit finding 09: an own live building
-        /// with a positive footprint on both axes whose health sits in
-        /// [1, <see cref="ConstructionRegistry.FrameMaximumHealth"/>]. It
-        /// deliberately does not compare health against the blueprint maximum, so
-        /// a completed row whose maximum is also 500 (GLA 317) or a damaged
-        /// building at or below 500 can produce an extra attempt; the server
-        /// refuses those without mutating the world.
-        /// </summary>
-        private bool IsOwnFrameCandidate(int slot)
+        private bool IsBuildingBlueprint(int slot)
         {
             if (!_world.TryGetSlotState(slot, out var state))
-            {
-                return false;
-            }
-
-            if (!state.IsLive ||
-                state.Owner != LocalPlayerId ||
-                state.Health < 1 ||
-                state.Health > ConstructionRegistry.FrameMaximumHealth)
             {
                 return false;
             }
@@ -974,6 +998,23 @@ namespace GlobalFront.Client.Presentation
             var blueprint = state.Blueprint.Value;
             return blueprint < _positiveFootprintByBlueprint.Length &&
                    _positiveFootprintByBlueprint[blueprint];
+        }
+
+        private bool HasLivingOwnBuilderSelected()
+        {
+            for (var index = 0; index < _selectedCount; index++)
+            {
+                if (_world.TryGetSlotState(_selectedSlots[index], out var state) &&
+                    state.IsLive &&
+                    state.Health > 0 &&
+                    state.Owner == LocalPlayerId &&
+                    FactionRosterCompletenessValidator.IsBuilderBlueprint(state.Blueprint.Value))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

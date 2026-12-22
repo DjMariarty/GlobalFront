@@ -90,7 +90,7 @@ namespace GlobalFront.Tests.EditMode.Server.Transport
 
             var countA = 0;
             PlayerStateSyncPayload payloadA = default;
-            clientA.PlayerStateSyncReceived += (payload, digestCount) =>
+            clientA.PlayerStateSyncReceived += (payload, digestCount, constructionCount) =>
             {
                 payloadA = payload;
                 countA++;
@@ -98,7 +98,7 @@ namespace GlobalFront.Tests.EditMode.Server.Transport
 
             var countB = 0;
             PlayerStateSyncPayload payloadB = default;
-            clientB.PlayerStateSyncReceived += (payload, digestCount) =>
+            clientB.PlayerStateSyncReceived += (payload, digestCount, constructionCount) =>
             {
                 payloadB = payload;
                 countB++;
@@ -137,7 +137,7 @@ namespace GlobalFront.Tests.EditMode.Server.Transport
             var malformedBefore = client.Carrier.Metrics.DroppedMalformed;
 
             var received = 0;
-            client.PlayerStateSyncReceived += (payload, digestCount) => received++;
+            client.PlayerStateSyncReceived += (payload, digestCount, constructionCount) => received++;
 
             // A real envelope header with the client's own token, but a body
             // no decoder can accept (version byte 0xFF).

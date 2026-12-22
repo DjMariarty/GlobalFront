@@ -4,6 +4,7 @@ using GlobalFront.Core.Commands;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Server;
+using GlobalFront.Server.Sessions;
 using GlobalFront.Server.Transport;
 
 namespace GlobalFront.Client
@@ -20,9 +21,13 @@ namespace GlobalFront.Client
     /// <see cref="MatchCommandRejection"/>), so the reason of a rejection is
     /// never lost.
     /// </summary>
-    public sealed class NetworkCommandChannel : ICommandChannel
+    public sealed class NetworkCommandChannel : ICommandChannel, ICommandChannelDiagnostics, IDisposable
     {
         private readonly ClientTransportEndpoint _endpoint;
+        private readonly Action<CommandAckPayload> _ackHandler;
+        private readonly Action<TransportDisconnectReason> _lostHandler;
+        private readonly Action<TransportDisconnectReason> _terminatedHandler;
+        private bool _disposed;
         private readonly byte[] _encodeBuffer =
             new byte[CommandWireCodec.HeaderSizeBytes +
                 1 + SimulationConstantsMaxEntities() * 8 + 32];
@@ -34,13 +39,28 @@ namespace GlobalFront.Client
         /// </summary>
         public event Action<CommandAckPayload> CommandResultReceived;
 
+        /// <summary>
+        /// Raised once per transport loss/termination so observers can close
+        /// pending attempts as Unknown before a new session starts. The sink
+        /// subscribes exactly once and releases symmetrically in Dispose.
+        /// </summary>
+        public event Action SessionLost;
+
         public NetworkCommandChannel(ClientTransportEndpoint endpoint)
         {
             _endpoint = endpoint ?? throw new ArgumentNullException(nameof(endpoint));
-            _endpoint.CommandAckReceived += OnCommandAck;
+            _ackHandler = OnCommandAck;
+            _lostHandler = OnEndpointLost;
+            _terminatedHandler = OnEndpointTerminated;
+            _endpoint.CommandAckReceived += _ackHandler;
+            _endpoint.Lost += _lostHandler;
+            _endpoint.Terminated += _terminatedHandler;
         }
 
         public ClientTransportEndpoint Endpoint => _endpoint;
+
+        /// <summary>Exact session-gate reason of the last local pre-flight refusal.</summary>
+        public SessionRejection LastSessionRejection { get; private set; }
 
         public MatchCommandRejection TrySubmitMove(
             CommandHeader header,
@@ -48,22 +68,20 @@ namespace GlobalFront.Client
             WorldPointMm destination,
             FormationSpec formation)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (entities == null || entities.Length == 0 ||
                 entities.Length > SimulationConstantsMaxEntities())
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeMove(
                 _encodeBuffer, header, entities, destination, formation);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitAttack(
@@ -71,40 +89,36 @@ namespace GlobalFront.Client
             EntityId[] attackers,
             EntityId target)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (attackers == null || attackers.Length == 0 ||
                 attackers.Length > SimulationConstantsMaxEntities())
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeAttack(_encodeBuffer, header, attackers, target);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitStop(CommandHeader header, EntityId[] entities)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (entities == null || entities.Length == 0 ||
                 entities.Length > SimulationConstantsMaxEntities())
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeStop(_encodeBuffer, header, entities);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitBuild(
@@ -114,21 +128,19 @@ namespace GlobalFront.Client
             int gridCellX,
             int gridCellZ)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (!builder.IsValid || blueprint.Value == 0)
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeBuild(
                 _encodeBuffer, header, blueprint, gridCellX, gridCellZ, builder);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitProduce(
@@ -136,20 +148,18 @@ namespace GlobalFront.Client
             EntityId factory,
             BlueprintId blueprint)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (!factory.IsValid || blueprint.Value == 0)
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeProduce(_encodeBuffer, header, factory, blueprint);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitCancel(
@@ -157,20 +167,18 @@ namespace GlobalFront.Client
             EntityId target,
             int slotIndex)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (!target.IsValid || slotIndex < -1 || slotIndex > 8)
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeCancel(_encodeBuffer, header, target, slotIndex);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
         }
 
         public MatchCommandRejection TrySubmitAssignBuilder(
@@ -178,23 +186,79 @@ namespace GlobalFront.Client
             EntityId builder,
             EntityId site)
         {
-            if (_endpoint.State != ClientTransportState.Established)
+            if (_disposed || _endpoint.State != ClientTransportState.Established)
             {
-                return MatchCommandRejection.SessionRejected;
+                return SessionUnavailable();
             }
 
             if (!builder.IsValid || !site.IsValid)
             {
-                return MatchCommandRejection.InvalidPayload;
+                return InvalidPayloadRefusal();
             }
 
             var length = CommandWireCodec.EncodeAssignBuilder(_encodeBuffer, header, builder, site);
-            return _endpoint.TrySendCommand(_encodeBuffer, length)
-                ? MatchCommandRejection.None
-                : MatchCommandRejection.SessionRejected;
+            return TrySendCommand(length);
+        }
+
+        private MatchCommandRejection TrySendCommand(int length)
+        {
+            if (_disposed)
+            {
+                return DisposedRefusal();
+            }
+
+            if (_endpoint.TrySendCommand(_encodeBuffer, length))
+            {
+                LastSessionRejection = SessionRejection.None;
+                return MatchCommandRejection.None;
+            }
+
+            LastSessionRejection = SessionRejection.SessionNotConnected;
+            return MatchCommandRejection.SessionRejected;
+        }
+
+        private MatchCommandRejection SessionUnavailable()
+        {
+            if (_disposed)
+            {
+                return DisposedRefusal();
+            }
+
+            LastSessionRejection = SessionRejection.SessionNotConnected;
+            return MatchCommandRejection.SessionRejected;
+        }
+
+        private MatchCommandRejection DisposedRefusal()
+        {
+            LastSessionRejection = SessionRejection.SessionClosed;
+            return MatchCommandRejection.SessionRejected;
+        }
+
+        private MatchCommandRejection InvalidPayloadRefusal()
+        {
+            LastSessionRejection = SessionRejection.None;
+            return MatchCommandRejection.InvalidPayload;
         }
 
         private void OnCommandAck(CommandAckPayload ack) => CommandResultReceived?.Invoke(ack);
+
+        private void OnEndpointLost(TransportDisconnectReason reason) => SessionLost?.Invoke();
+
+        private void OnEndpointTerminated(TransportDisconnectReason reason) => SessionLost?.Invoke();
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _endpoint.CommandAckReceived -= _ackHandler;
+            _endpoint.Lost -= _lostHandler;
+            _endpoint.Terminated -= _terminatedHandler;
+            SessionLost?.Invoke();
+        }
 
         private static int SimulationConstantsMaxEntities() =>
             GlobalFront.Core.Simulation.SimulationConstants.MaxSelectedEntities;

@@ -91,4 +91,54 @@ namespace GlobalFront.Core.Economy
         /// <summary>Ticks left on the head item; 0 when the queue is empty.</summary>
         public ushort HeadRemainingTicks { get; }
     }
+
+    /// <summary>
+    /// One active construction site of the owning player inside the v2
+    /// <see cref="PlayerStateSyncPayload"/>. The record is keyed by the real
+    /// building entity id so presentation never infers construction state from
+    /// hit points or a reused replication slot.
+    /// </summary>
+    public readonly struct PlayerConstructionDigestEntry
+    {
+        /// <summary>Site is powered (Modular frames; DozerWorker sites are always powered).</summary>
+        public const byte FlagPowered = 1;
+
+        /// <summary>Site uses <c>ConstructionMethod.Modular</c> rather than a DozerWorker.</summary>
+        public const byte FlagModular = 2;
+
+        /// <summary>Site currently makes no progress (unpowered Modular or empty DozerWorker).</summary>
+        public const byte FlagFrozen = 4;
+
+        /// <summary>Every flag bit the v2 wire defines; other bits are invalid.</summary>
+        public const byte ValidFlags = FlagPowered | FlagModular | FlagFrozen;
+
+        public PlayerConstructionDigestEntry(
+            ulong buildingEntityId,
+            ushort progressMilli,
+            byte presentBuilders,
+            byte flags)
+        {
+            BuildingEntityId = buildingEntityId;
+            ProgressMilli = progressMilli;
+            PresentBuilders = presentBuilders;
+            Flags = flags;
+        }
+
+        public ulong BuildingEntityId { get; }
+
+        /// <summary>Construction progress in per-mille; active sites are 0..999.</summary>
+        public ushort ProgressMilli { get; }
+
+        /// <summary>Builders alive and inside the work radius during the last tick.</summary>
+        public byte PresentBuilders { get; }
+
+        /// <summary><see cref="FlagPowered"/> | <see cref="FlagModular"/> | <see cref="FlagFrozen"/>.</summary>
+        public byte Flags { get; }
+
+        public bool IsPowered => (Flags & FlagPowered) != 0;
+
+        public bool IsModular => (Flags & FlagModular) != 0;
+
+        public bool IsFrozen => (Flags & FlagFrozen) != 0;
+    }
 }

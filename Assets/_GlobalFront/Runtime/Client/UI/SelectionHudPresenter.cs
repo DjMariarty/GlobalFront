@@ -303,6 +303,15 @@ namespace GlobalFront.Client.UI
         public string DisplayedKindCount(byte kind) =>
             (uint)kind < (uint)_cachedKindCounts.Length ? _cachedKindCounts[kind] : null;
 
+        /// <summary>Outcome currently displayed in the Result row.</summary>
+        public string DisplayedRejection => _cachedRejection;
+
+        /// <summary>Channel-handoff count currently displayed in the Issued row.</summary>
+        public string DisplayedIssued => _cachedIssued;
+
+        /// <summary>Unique refusal count currently displayed in the Refused row.</summary>
+        public string DisplayedRefused => _cachedRefused;
+
         /// <summary>Drops the panel and every row with it.</summary>
         public void Release()
         {

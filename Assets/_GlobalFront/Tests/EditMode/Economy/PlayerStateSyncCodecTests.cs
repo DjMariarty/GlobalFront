@@ -90,8 +90,12 @@ namespace GlobalFront.Tests.EditMode.Economy
         {
             Assert.That(PlayerStateSyncCodec.HeaderSizeBytes, Is.EqualTo(28));
             Assert.That(PlayerStateSyncCodec.EntrySizeBytes, Is.EqualTo(13));
-            Assert.That(PlayerStateSyncCodec.GetEncodedSize(0), Is.EqualTo(28));
-            Assert.That(PlayerStateSyncCodec.GetEncodedSize(3), Is.EqualTo(28 + 3 * 13));
+            Assert.That(PlayerStateSyncCodec.GetEncodedSize(0), Is.EqualTo(28 + 1));
+            Assert.That(PlayerStateSyncCodec.GetEncodedSize(3), Is.EqualTo(28 + 3 * 13 + 1));
+            Assert.That(PlayerStateSyncCodec.ConstructionEntrySizeBytes, Is.EqualTo(12));
+            Assert.That(
+                PlayerStateSyncCodec.GetEncodedSize(128, 128),
+                Is.EqualTo(28 + 128 * 13 + 1 + 128 * 12));
 
             var buffer = new byte[PlayerStateSyncCodec.GetEncodedSize(1)];
             int written = PlayerStateSyncCodec.Encode(
@@ -103,8 +107,9 @@ namespace GlobalFront.Tests.EditMode.Economy
         public void HeaderBytes_GoldenLayout_IsStable()
         {
             var buffer = new byte[PlayerStateSyncCodec.GetEncodedSize(1)];
-            PlayerStateSyncCodec.Encode(
-                buffer, MakePayload(0x0102030405060708), new[] { new PlayerQueueDigestEntry(0xAABBCCDDEEFF0011, 255, 0x1234, 0x5678) });
+            var written = PlayerStateSyncCodec.Encode(
+                buffer, MakePayload(0x0102030405060708), new[] { new PlayerQueueDigestEntry(0x2ABBCCDDEEFF0011, 9, 0x1234, 0x5678) });
+            Assert.That(written, Is.EqualTo(PlayerStateSyncCodec.GetEncodedSize(1)));
 
             Assert.That(buffer[0], Is.EqualTo(PlayerStateSyncCodec.Version));
             Assert.That(buffer[1], Is.EqualTo(0x08), "tick is little-endian");
@@ -116,11 +121,12 @@ namespace GlobalFront.Tests.EditMode.Economy
             Assert.That(buffer[26], Is.EqualTo(1), "isLowPower encodes as 1");
             Assert.That(buffer[27], Is.EqualTo(1), "digest count");
             Assert.That(buffer[28], Is.EqualTo(0x11), "entity id is little-endian");
-            Assert.That(buffer[35], Is.EqualTo(0xAA));
-            Assert.That(buffer[36], Is.EqualTo(255), "queue count");
+            Assert.That(buffer[35], Is.EqualTo(0x2A));
+            Assert.That(buffer[36], Is.EqualTo(9), "queue count");
             Assert.That(buffer[37], Is.EqualTo(0x34));
             Assert.That(buffer[39], Is.EqualTo(0x78), "remaining ticks, little-endian low byte");
             Assert.That(buffer[40], Is.EqualTo(0x56), "remaining ticks, high byte");
+            Assert.That(buffer[41], Is.EqualTo(0), "v2 construction count follows the digest");
         }
 
         [Test]
@@ -158,7 +164,8 @@ namespace GlobalFront.Tests.EditMode.Economy
             var full = new byte[PlayerStateSyncCodec.GetEncodedSize(digest.Length)];
             PlayerStateSyncCodec.Encode(full, MakePayload(1), digest);
 
-            // The header claims 3 entries; the body only carries 2.
+            // The header claims 3 entries; the body only carries 2 and not even
+            // the following construction-count byte.
             var truncated = new byte[PlayerStateSyncCodec.HeaderSizeBytes + 2 * PlayerStateSyncCodec.EntrySizeBytes];
             full.AsSpan(0, truncated.Length).CopyTo(truncated);
 
@@ -186,7 +193,8 @@ namespace GlobalFront.Tests.EditMode.Economy
         {
             var digest = MakeDigest();
             var buffer = new byte[PlayerStateSyncCodec.GetEncodedSize(digest.Length) + 4];
-            PlayerStateSyncCodec.Encode(buffer, MakePayload(1), digest);
+            var written = PlayerStateSyncCodec.Encode(buffer, MakePayload(1), digest);
+            Assert.That(written, Is.EqualTo(PlayerStateSyncCodec.GetEncodedSize(digest.Length)));
 
             Assert.That(
                 PlayerStateSyncCodec.TryDecode(buffer, new PlayerQueueDigestEntry[4], out _, out _, out var error),
@@ -234,6 +242,17 @@ namespace GlobalFront.Tests.EditMode.Economy
             Assert.That(
                 PlayerStateSyncCodec.Encode(bigBuffer, MakePayload(1), hugeQueue), Is.EqualTo(-1),
                 "a queue count beyond one byte must not encode");
+
+            var overSlotQueue = new[] { new PlayerQueueDigestEntry(1, 10, 2, 3) };
+            Assert.That(
+                PlayerStateSyncCodec.Encode(bigBuffer, MakePayload(1), overSlotQueue), Is.EqualTo(-1),
+                "the wire accepts only the nine production slots");
+
+            var legacy = new PlayerStateSyncPayload(
+                1, 1, new PlayerId(1), 0, 0, 0, 0, false);
+            Assert.That(
+                PlayerStateSyncCodec.Encode(bigBuffer, legacy, digest), Is.EqualTo(-1),
+                "v1 has no construction section and must not encode as current");
         }
     }
 }

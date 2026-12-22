@@ -7,6 +7,18 @@ using GlobalFront.Server;
 namespace GlobalFront.Client
 {
     /// <summary>
+    /// Optional diagnostics surface for channels that can report the exact
+    /// session-gate refusal behind <see cref="MatchCommandRejection.SessionRejected"/>
+    /// (audit subpackage 3A, item 22). Channels that collapse the session
+    /// reason keep working: the sink falls back to
+    /// <see cref="GlobalFront.Server.Sessions.SessionRejection.None"/>.
+    /// </summary>
+    public interface ICommandChannelDiagnostics
+    {
+        GlobalFront.Server.Sessions.SessionRejection LastSessionRejection { get; }
+    }
+
+    /// <summary>
     /// Abstraction that decouples the client-side command queue from a
     /// specific authoritative backend. Implementations forward validated
     /// commands to either a local <see cref="LocalMatchHost"/> or a future

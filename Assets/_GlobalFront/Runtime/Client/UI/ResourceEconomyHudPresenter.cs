@@ -1,4 +1,5 @@
 using GlobalFront.Client.Replication;
+using GlobalFront.Core.Economy;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -202,6 +203,22 @@ namespace GlobalFront.Client.UI
 
             // OD-24: the unchanged-frame path is this return — no format, no write,
             // no graphic dirtied, no allocation.
+            if (!_state.UpdateFromPayload(in payload))
+            {
+                return false;
+            }
+
+            ApplyState();
+            return true;
+        }
+
+        /// <summary>
+        /// Feeds the same private-state contract from the local authoritative
+        /// path (audit subpackage 3A): the local slice reads the MatchServer
+        /// directly, so its resource panel never depends on a network packet.
+        /// </summary>
+        public bool UpdateFromPayload(in PlayerStateSyncPayload payload)
+        {
             if (!_state.UpdateFromPayload(in payload))
             {
                 return false;

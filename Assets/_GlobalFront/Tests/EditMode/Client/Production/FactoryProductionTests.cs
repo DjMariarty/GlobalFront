@@ -355,14 +355,14 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         public void ProductionMenu_ShowsForCompletedFactoryOnly()
         {
             // A completed barracks (full health) → production mode.
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.CurrentMode, Is.EqualTo(ProductionMenuPresenter.MenuMode.Production));
             Assert.That(_menu.IsVisible, Is.True);
 
             // A frame of the same barracks (health below the blueprint maximum) →
             // construction mode.
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 200, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Construction, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.CurrentMode, Is.EqualTo(ProductionMenuPresenter.MenuMode.Construction));
         }
@@ -370,17 +370,17 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         [Test]
         public void ProductionMenu_HidesWhenNothingOrNonProductionSelected()
         {
-            _menu.Sync(false, default, BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(false, default, BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.IsVisible, Is.False);
 
             // A builder is not a production building.
-            _menu.Sync(true, new EntityId(11), BuilderBlueprint, health: 600, credits: 10_000,
+            _menu.Sync(true, new EntityId(11), BuilderBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.IsVisible, Is.False);
 
             // A completed HQ is not a production building either.
-            _menu.Sync(true, new EntityId(12), new BlueprintId(110), health: 4000, credits: 10_000,
+            _menu.Sync(true, new EntityId(12), new BlueprintId(110), OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.IsVisible, Is.False);
         }
@@ -388,7 +388,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         [Test]
         public void ProductionMenu_OffersFactionUnitsForTheBuildingRole()
         {
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
 
             Assert.That(_menu.EntryCount, Is.GreaterThan(0));
@@ -404,7 +404,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 "the lowest USA infantry id is the first button");
 
             // A completed war factory offers vehicles instead.
-            _menu.Sync(true, new EntityId(11), FactoryBlueprint, health: 2500, credits: 10_000,
+            _menu.Sync(true, new EntityId(11), FactoryBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.EntryCount, Is.GreaterThan(0));
             for (var slot = 0; slot < _menu.EntryCount; slot++)
@@ -417,18 +417,18 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         [Test]
         public void ProductionMenu_GreysButtonsByCreditsAndQueueCapacity()
         {
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 0,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 0,
                 hasDigest: false, digest: default);
             Assert.That(_menu.GetUnitButton(0).interactable, Is.False,
                 "no credits, no order");
 
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 1_000_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 1_000_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.GetUnitButton(0).interactable, Is.True);
 
             var fullQueue = new PlayerQueueDigestEntry(
                 buildingEntityId: 10, queueCount: 9, headBlueprintId: 100, headRemainingTicks: 50);
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 1_000_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 1_000_000,
                 hasDigest: true, digest: fullQueue);
             Assert.That(_menu.GetUnitButton(0).interactable, Is.False,
                 "a full queue (9 slots) refuses orders before the server has to");
@@ -443,7 +443,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 headBlueprintId: RangerBlueprint.Value,
                 headRemainingTicks: (ushort)(ranger.BuildTimeTicks / 2));
 
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: true, digest: halfDone);
 
             Assert.That(_menu.HeadLabel.text, Is.EqualTo(ProductionText.DisplayNameFor(ranger)));
@@ -457,7 +457,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         {
             var queued = new PlayerQueueDigestEntry(
                 buildingEntityId: 10, queueCount: 2, headBlueprintId: 100, headRemainingTicks: 40);
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: true, digest: queued);
             _menu.RequestedTick = 7;
 
@@ -475,7 +475,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         [Test]
         public void ProductionMenu_ConstructionFrameOffersCancelConstruction()
         {
-            _menu.Sync(true, new EntityId(12), BarracksBlueprint, health: 200, credits: 10_000,
+            _menu.Sync(true, new EntityId(12), BarracksBlueprint, OwnedBuildingStatus.Construction, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             Assert.That(_menu.CurrentMode, Is.EqualTo(ProductionMenuPresenter.MenuMode.Construction));
             _menu.RequestedTick = 9;
@@ -495,7 +495,7 @@ namespace GlobalFront.Tests.EditMode.Client.Production
         {
             var digest = new PlayerQueueDigestEntry(
                 buildingEntityId: 10, queueCount: 2, headBlueprintId: 100, headRemainingTicks: 40);
-            _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500, credits: 10_000,
+            _menu.Sync(true, new EntityId(10), BarracksBlueprint, OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: true, digest: digest);
 
             // Statement-bodied lambda on purpose: a value-returning one binds the
@@ -503,7 +503,8 @@ namespace GlobalFront.Tests.EditMode.Client.Production
             Assert.That(
                 () =>
                 {
-                    _menu.Sync(true, new EntityId(10), BarracksBlueprint, health: 1500,
+                    _menu.Sync(true, new EntityId(10), BarracksBlueprint,
+                        OwnedBuildingStatus.Operational, progressMilli: 0,
                         credits: 10_000, hasDigest: true, digest: digest);
                 },
                 Is.Not.AllocatingGCMemory(),

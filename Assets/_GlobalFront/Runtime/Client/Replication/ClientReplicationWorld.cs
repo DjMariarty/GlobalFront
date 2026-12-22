@@ -220,6 +220,7 @@ namespace GlobalFront.Client.Replication
         private const int EmptyBucket = 0;
 
         private readonly ClientUnitState[] _slots;
+        private readonly ulong[] _observedAtTick;
         private readonly int[] _freeSlots;
         private readonly int[] _index;
         private readonly int _indexMask;
@@ -240,6 +241,7 @@ namespace GlobalFront.Client.Replication
             }
 
             _slots = new ClientUnitState[capacity];
+            _observedAtTick = new ulong[capacity];
             _freeSlots = new int[capacity];
             _checksumSlots = new int[capacity];
 
@@ -291,6 +293,15 @@ namespace GlobalFront.Client.Replication
         /// <summary>Free slots currently available for ADD records.</summary>
         public int FreeCapacity => _freeCount;
 
+        /// <summary>
+        /// Authoritative tick of the keyframe/delta currently being applied.
+        /// The receiver stamps it before the first record of a message so every
+        /// ADD records the world tick at which the entity was first observed;
+        /// presentation uses it to reject a private snapshot older than the
+        /// building's appearance (audit subpackage 3A).
+        /// </summary>
+        public ulong ObservationTick { get; set; }
+
         /// <summary>True when <paramref name="additionalUnits"/> more ADDs fit.</summary>
         public bool HasCapacityFor(int additionalUnits) =>
             additionalUnits >= 0 && additionalUnits <= _freeCount;
@@ -321,6 +332,7 @@ namespace GlobalFront.Client.Replication
 
             var slot = _freeSlots[--_freeCount];
             _slots[slot] = ClientUnitState.FromAdd(in add);
+            _observedAtTick[slot] = ObservationTick;
             InsertIndex(add.Entity.Value, slot);
             LiveCount++;
             return ClientWorldApplyResult.Ok;
@@ -384,6 +396,7 @@ namespace GlobalFront.Client.Replication
 
             RemoveFromIndex(remove.Entity.Value, slot);
             _slots[slot] = default;
+            _observedAtTick[slot] = 0;
             _freeSlots[_freeCount++] = slot;
             LiveCount--;
 
@@ -430,6 +443,19 @@ namespace GlobalFront.Client.Replication
             }
 
             state = _slots[slot];
+            return true;
+        }
+
+        /// <summary>World tick at which the live entity was first observed.</summary>
+        public bool TryGetObservedTick(EntityId entity, out ulong tick)
+        {
+            if (!TryFindSlot(entity, out var slot))
+            {
+                tick = 0;
+                return false;
+            }
+
+            tick = _observedAtTick[slot];
             return true;
         }
 
@@ -599,6 +625,7 @@ namespace GlobalFront.Client.Replication
         private void ClearStorage()
         {
             Array.Clear(_slots, 0, _slots.Length);
+            Array.Clear(_observedAtTick, 0, _observedAtTick.Length);
             Array.Clear(_index, 0, _index.Length);
 
             // The stack is refilled backwards so that slots are handed out in

@@ -1,5 +1,6 @@
 using System;
 using GlobalFront.Core.Economy;
+using GlobalFront.Core.Model;
 using GlobalFront.Core.Snapshot;
 using GlobalFront.Server.Transport;
 
@@ -256,11 +257,20 @@ namespace GlobalFront.Client.Replication
         // never simulation.
         private readonly PlayerQueueDigestEntry[] _playerStateDigest =
             new PlayerQueueDigestEntry[PlayerStateSyncCodec.MaxQueueDigestEntries];
+        private readonly PlayerConstructionDigestEntry[] _playerStateConstructions =
+            new PlayerConstructionDigestEntry[PlayerStateSyncCodec.MaxConstructionEntries];
+        private readonly PlayerQueueDigestEntry[] _playerStateScratchDigest =
+            new PlayerQueueDigestEntry[PlayerStateSyncCodec.MaxQueueDigestEntries];
+        private readonly PlayerConstructionDigestEntry[] _playerStateScratchConstructions =
+            new PlayerConstructionDigestEntry[PlayerStateSyncCodec.MaxConstructionEntries];
         private PlayerStateSyncPayload _latestPlayerState;
         private int _latestPlayerStateDigestCount;
+        private int _latestPlayerStateConstructionCount;
         private bool _hasPlayerState;
+        private SessionId _playerStateSession;
         private int _playerStateSyncCount;
         private int _playerStateSyncRejectedCount;
+        private int _playerStateSessionResetCount;
 
         public ClientTransportReplicationBridge(IReplicationUplink uplink, ClientReplicationReceiver receiver)
             : this(uplink, receiver, ClientTransportReplicationBridgeConfig.Default)
@@ -342,35 +352,134 @@ namespace GlobalFront.Client.Replication
         /// <summary>PlayerStateSync messages refused by the local shape check.</summary>
         public int PlayerStateSyncRejectedCount => _playerStateSyncRejectedCount;
 
+        /// <summary>Session-boundary resets of the stored private state.</summary>
+        public int PlayerStateSessionResetCount => _playerStateSessionResetCount;
+
+        /// <summary>True once a valid v2 snapshot has been accepted for the current session.</summary>
+        public bool HasPlayerState => _hasPlayerState;
+
+        /// <summary>Tick of the latest accepted snapshot, or 0 when none is held.</summary>
+        public ulong PlayerStateTick => _hasPlayerState ? _latestPlayerState.Tick : 0UL;
+
+        /// <summary>Owner of the latest accepted snapshot, or an invalid id.</summary>
+        public PlayerId PlayerStatePlayer => _hasPlayerState ? _latestPlayerState.Player : default;
+
         /// <summary>
-        /// M2 remediation (P1-03): stores the latest owner-only economy digest
-        /// (opcode 15) arriving through <see cref="ClientTransportEndpoint.PlayerStateSyncReceived"/>.
-        /// The digest entries are copied into preallocated storage — they stay
-        /// valid after the transport's own decode sink is reused by the next
-        /// message. Display-only state: nothing here touches simulation.
+        /// M2 remediation (P1-03) + audit subpackage 3A: stores the latest
+        /// owner-only state snapshot (opcode 15 v2). One update replaces the
+        /// previous construction list entirely (including an empty list) and
+        /// applies atomically: every structural/ownership/freshness check runs
+        /// before the first destination write, so a refused packet leaves the
+        /// previous state untouched. Entry 0 is the queue digest head.
         /// </summary>
         public void HandlePlayerStateSync(
             ClientTransportEndpoint source,
             PlayerStateSyncPayload payload,
-            int digestCount)
+            int digestCount,
+            int constructionCount)
         {
             if (source == null ||
                 digestCount < 0 ||
-                digestCount > PlayerStateSyncCodec.MaxQueueDigestEntries)
+                digestCount > PlayerStateSyncCodec.MaxQueueDigestEntries ||
+                constructionCount < 0 ||
+                constructionCount > PlayerStateSyncCodec.MaxConstructionEntries)
             {
                 _playerStateSyncRejectedCount++;
                 return;
             }
 
-            for (var index = 0; index < digestCount; index++)
+            if (!payload.Player.IsValid || payload.Version != PlayerStateSyncCodec.Version)
             {
-                _playerStateDigest[index] = source.GetPlayerStateSyncDigest(index);
+                _playerStateSyncRejectedCount++;
+                return;
             }
 
+            // Messages only apply to an idle (direct-test) or established
+            // endpoint; an in-flight reconnect must not surface old-session
+            // data. On an established endpoint the owner must match the
+            // session's assigned player.
+            if (source.State != ClientTransportState.Idle &&
+                source.State != ClientTransportState.Established)
+            {
+                _playerStateSyncRejectedCount++;
+                return;
+            }
+
+            if (source.State == ClientTransportState.Established &&
+                source.Player != payload.Player)
+            {
+                _playerStateSyncRejectedCount++;
+                return;
+            }
+
+            if (_hasPlayerState)
+            {
+                if (source.Session != _playerStateSession)
+                {
+                    _playerStateSyncRejectedCount++;
+                    return;
+                }
+
+                if (payload.Tick < _latestPlayerState.Tick ||
+                    (payload.Tick == 0 && _latestPlayerState.Tick > 0))
+                {
+                    _playerStateSyncRejectedCount++;
+                    return;
+                }
+            }
+
+            for (var index = 0; index < digestCount; index++)
+            {
+                _playerStateScratchDigest[index] = source.GetPlayerStateSyncDigest(index);
+            }
+
+            for (var index = 0; index < constructionCount; index++)
+            {
+                _playerStateScratchConstructions[index] = source.GetPlayerStateSyncConstruction(index);
+            }
+
+            if (PlayerStateSyncCodec.ValidateSnapshot(
+                    _playerStateScratchDigest.AsSpan(0, digestCount),
+                    _playerStateScratchConstructions.AsSpan(0, constructionCount)) !=
+                PlayerStateSyncError.None)
+            {
+                _playerStateSyncRejectedCount++;
+                return;
+            }
+
+            Array.Copy(_playerStateScratchDigest, _playerStateDigest, digestCount);
+            Array.Copy(_playerStateScratchConstructions, _playerStateConstructions, constructionCount);
             _latestPlayerState = payload;
             _latestPlayerStateDigestCount = digestCount;
+            _latestPlayerStateConstructionCount = constructionCount;
+            _playerStateSession = source.Session;
             _hasPlayerState = true;
             _playerStateSyncCount++;
+        }
+
+        /// <summary>Compatibility overload for queue-only direct callers.</summary>
+        public void HandlePlayerStateSync(
+            ClientTransportEndpoint source,
+            PlayerStateSyncPayload payload,
+            int digestCount)
+        {
+            HandlePlayerStateSync(source, payload, digestCount, 0);
+        }
+
+        /// <summary>
+        /// Clears the stored private state at a session boundary (disconnect,
+        /// reconnect/resync, player or match change). After this call the next
+        /// snapshot is accepted from scratch and can never be masked by old
+        /// data, even at the same paused tick.
+        /// </summary>
+        public void ClearPlayerState()
+        {
+            _hasPlayerState = false;
+            _latestPlayerState = default;
+            _latestPlayerStateDigestCount = 0;
+            _latestPlayerStateConstructionCount = 0;
+            _playerStateSession = default;
+            _playerStateSessionResetCount++;
         }
 
         /// <summary>
@@ -385,12 +494,28 @@ namespace GlobalFront.Client.Replication
             return _hasPlayerState;
         }
 
+        /// <summary>Latest private snapshot plus both section counts.</summary>
+        public bool TryGetLatestPlayerState(
+            out PlayerStateSyncPayload payload,
+            out int digestCount,
+            out int constructionCount)
+        {
+            payload = _latestPlayerState;
+            digestCount = _latestPlayerStateDigestCount;
+            constructionCount = _latestPlayerStateConstructionCount;
+            return _hasPlayerState;
+        }
+
         /// <summary>
         /// M2 remediation (P1-03): digest entry <paramref name="index"/> of the
         /// latest PlayerStateSync (see <see cref="TryGetLatestPlayerState"/>).
         /// </summary>
         public PlayerQueueDigestEntry GetPlayerStateDigest(int index) =>
             _playerStateDigest[index];
+
+        /// <summary>Construction entry <paramref name="index"/> of the latest v2 snapshot.</summary>
+        public PlayerConstructionDigestEntry GetPlayerStateConstruction(int index) =>
+            _playerStateConstructions[index];
 
         /// <summary>
         /// Drives the receiver's repair schedule and drains its feedback:

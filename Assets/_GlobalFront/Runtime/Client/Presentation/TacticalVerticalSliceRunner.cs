@@ -462,6 +462,8 @@ namespace GlobalFront.Client.Presentation
 
         private ClientReplicationReceiver _receiver;
         private ClientTransportReplicationBridge _bridge;
+        private PlayerStateSource _playerState;
+        private OwnedBuildingStateSource _buildingStates;
         private ClientReplicationWorld _world;
         private IBlueprintCatalog _blueprints;
         private UnitCatalog _catalog;
@@ -616,11 +618,13 @@ namespace GlobalFront.Client.Presentation
 
         /// <summary>
         /// The synced credit balance the placement mode and build menu gate on.
-        /// Fail-closed: until the first PlayerStateSync lands (1 Hz), the client
-        /// assumes it cannot afford anything and the ghost stays red.
+        /// Fail-closed: until the first valid snapshot lands, the client
+        /// assumes it cannot afford anything. The local slice reads the same
+        /// contract straight from the authoritative MatchServer, so its
+        /// buttons never stay grey from a missing network-only source.
         /// </summary>
         public int LocalCredits =>
-            _resourceHud != null && _resourceHud.State.HasState ? _resourceHud.State.Credits : 0;
+            _playerState != null && _playerState.HasState ? _playerState.Credits : 0;
 
         public ClientReplicationWorld World => _world;
 
@@ -708,6 +712,12 @@ namespace GlobalFront.Client.Presentation
         public ulong CurrentTick => _host != null ? _host.CurrentTick : _receiver?.LastAppliedTick ?? 0ul;
 
         public double RenderTick => _tickBuffer?.RenderTick ?? 0.0;
+
+        /// <summary>Unified owner private-state source (remote bridge or local server).</summary>
+        public PlayerStateSource PlayerState => _playerState;
+
+        /// <summary>Unified owned-building status source shared by menu and controller.</summary>
+        public OwnedBuildingStateSource BuildingStates => _buildingStates;
 
         public bool IsInitialized => _isInitialized;
 
@@ -899,6 +909,10 @@ namespace GlobalFront.Client.Presentation
                     "PumpNetwork needs a slice initialized in DedicatedClient mode");
             }
 
+            // Audit followup 3A P2: advance the sink's monotonic deadline
+            // before the session pumps incoming ACKs, so an answer that arrives
+            // at or after the deadline cannot be accepted by the old ordering.
+            _commandSink?.Pump(nowMs);
             _remoteSession.Pump(nowMs);
             CaptureReplicatedTick();
         }
@@ -966,12 +980,17 @@ namespace GlobalFront.Client.Presentation
         {
             EnsureInitialized();
 
+            // Keep the command sink on the same monotonic timeline before input
+            // can submit a new attempt this frame (audit followup 3A P2).
+            _commandSink?.Pump(ClockMilliseconds);
+
             // Mock mode short-circuits this, so a headless slice steps nothing it is not
             // told to; a played one reads the hardware once, before its readers run.
             _inputManager.ManualUpdate(deltaTimeSeconds);
 
             _cameraController.ManualUpdate(deltaTimeSeconds);
             _binder.Render(deltaTimeSeconds);
+            RefreshPlayerState();
 
             // Only now can the rings be restored: the keyframe handler released every
             // view, and this Render is the first call that rebinds them from the pool.
@@ -1027,19 +1046,57 @@ namespace GlobalFront.Client.Presentation
                 var hasSingle = _selection.SelectedCount == 1 &&
                     _world.TryGetSlotState(_selection.GetSelectedSlot(0), out selectedState) &&
                     selectedState.Owner == _localPlayer && selectedState.Health > 0;
+                var info = hasSingle && _buildingStates != null
+                    ? _buildingStates.Resolve(selectedState.Entity)
+                    : default;
+                var status = hasSingle
+                    ? info.Status
+                    : OwnedBuildingStatus.DestroyedOrAbsent;
                 PlayerQueueDigestEntry digest = default;
                 var hasDigest = hasSingle &&
-                    ProductionMenuPresenter.FindDigest(_bridge, selectedState.Entity, out digest);
+                    _playerState != null &&
+                    _playerState.TryGetDigest(selectedState.Entity, out digest);
                 _productionMenu.Sync(
                     hasSingle, selectedState.Entity, selectedState.Blueprint,
-                    selectedState.Health, LocalCredits, hasDigest, digest);
+                    status, info.ProgressMilli, LocalCredits, hasDigest, digest);
             }
 
             _overlayBatcher.BuildBatches(_binder, _cameraController.transform.rotation);
             _permanentHud.ManualUpdate(unscaledTimeSeconds);
             _selectionHud.ManualUpdate();
-            _resourceHud?.UpdateFromBridge(_bridge);
+            if (_resourceHud != null)
+            {
+                if (_playerState != null && _playerState.IsLocal &&
+                    _playerState.TryGetPayload(out var localPayload))
+                {
+                    _resourceHud.UpdateFromPayload(localPayload);
+                }
+                else
+                {
+                    _resourceHud.UpdateFromBridge(_bridge);
+                }
+            }
+
             _networkHud?.AdvanceRealTime(deltaTimeSeconds);
+        }
+
+        private void RefreshPlayerState()
+        {
+            if (_playerState == null)
+            {
+                return;
+            }
+
+            if (_playerState.IsLocal)
+            {
+                _playerState.RefreshLocal();
+            }
+
+            if (_buildingStates != null)
+            {
+                _buildingStates.LocalPlayerId = _localPlayer;
+                _buildingStates.WorldTick = CurrentTick;
+            }
         }
 
         /// <summary>
@@ -1299,9 +1356,14 @@ namespace GlobalFront.Client.Presentation
             _viewportCamera = null;
             _inputManager = null;
             _ownsInputManager = false;
+            // Symmetric release: the sink unsubscribes from CommandResultReceived
+            // and SessionLost before the runner forgets the channel/session.
+            _commandSink?.Dispose();
             _commandSink = null;
             _commandChannel = null;
             _bridge = null;
+            _playerState = null;
+            _buildingStates = null;
             _receiver = null;
             _world = null;
             _emitter = null;
@@ -1589,6 +1651,14 @@ namespace GlobalFront.Client.Presentation
                 _selection.LocalPlayerId = _localPlayer;
             }
 
+            if (_buildingStates != null)
+            {
+                _buildingStates.LocalPlayerId = _localPlayer;
+                _buildingStates.WorldTick = CurrentTick;
+            }
+
+            _playerState?.Clear();
+
             _networkHud?.SetSlotStatus(_localPlayer, SlotStatus.Connected);
             if (_networkHud != null && _remoteSession.RttSampleCount > 0)
             {
@@ -1788,6 +1858,24 @@ namespace GlobalFront.Client.Presentation
                 Mathf.Max(UnitOverlayBatcher.DefaultCapacity, _unitCount));
             _selection = new UnitSelectionController(
                 _binder, _world, _localPlayer, blueprints: _blueprints);
+
+            // Audit subpackage 3A: one private-state source and one building
+            // status source feed both the production menu and the selection
+            // controller. The local slice reads the authoritative MatchServer
+            // directly; a dedicated client reads the validated remote snapshot.
+            _playerState = new PlayerStateSource();
+            if (_host != null)
+            {
+                _playerState.ConfigureLocal(_host.Server, _localPlayer);
+            }
+            else
+            {
+                _playerState.ConfigureRemote(_bridge);
+            }
+
+            _buildingStates = new OwnedBuildingStateSource(
+                _playerState, _world, _blueprints, _localPlayer);
+            _selection.BuildingStates = _buildingStates;
         }
 
         /// <summary>

@@ -6,6 +6,7 @@ using GlobalFront.Client.Replication;
 using GlobalFront.Core.Catalog;
 using GlobalFront.Core.Combat;
 using GlobalFront.Core.Commands;
+using GlobalFront.Core.Economy;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Snapshot;
@@ -53,6 +54,8 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
         private UnitViewBinder _binder;
         private UnitSelectionController _selection;
         private TestProjector _projector;
+        private TestPlayerStateView _stateView;
+        private OwnedBuildingStateSource _buildingStates;
         private ulong _tick;
 
         [SetUp]
@@ -65,8 +68,35 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             _binder = new UnitViewBinder(_pool, _world, _buffer);
             _selection = new UnitSelectionController(
                 _binder, _world, LocalPlayer, blueprints: Catalog);
+            _stateView = new TestPlayerStateView(LocalPlayer);
+            _buildingStates = new OwnedBuildingStateSource(
+                _stateView, _world, Catalog, LocalPlayer);
+            _selection.BuildingStates = _buildingStates;
             _projector = new TestProjector();
             _tick = 10;
+        }
+
+        private void SetConstruction(ulong entity, ushort progressMilli = 0, byte presentBuilders = 1)
+        {
+            _stateView.Constructions[entity] = new PlayerConstructionDigestEntry(
+                entity,
+                progressMilli,
+                presentBuilders,
+                (byte)(PlayerConstructionDigestEntry.FlagPowered |
+                    (presentBuilders == 0 ? PlayerConstructionDigestEntry.FlagFrozen : 0)));
+        }
+
+        private void SetOperational(ulong entity, bool production = false)
+        {
+            _stateView.Constructions.Remove(entity);
+            if (production)
+            {
+                _stateView.Digests[entity] = new PlayerQueueDigestEntry(entity, 0, 0, 0);
+            }
+            else
+            {
+                _stateView.Digests.Remove(entity);
+            }
         }
 
         [TearDown]
@@ -194,6 +224,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             // Frame 113: normal maximum 1500, spawned with the 500-HP frame pool.
             Spawn(1, 9_000, 2_000, Structure, 113, ConstructionRegistry.FrameMaximumHealth);
             Spawn(2, 1_000, 2_000, Tank, 174, 100);
+            SetConstruction(1);
             Select(2);
 
             var sink = new CapturingSink();
@@ -224,6 +255,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             // server refuse.
             Spawn(1, 9_000, 2_000, Structure, 317, 500);
             Spawn(2, 1_000, 2_000, Infantry, 373, 100);
+            SetConstruction(1);
             Select(2);
             var sink = new CapturingSink();
             Assert.That(
@@ -254,11 +286,12 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
         }
 
         [Test]
-        public void Client_DamagedFrame_Matched_Health501FallsBackToMove()
+        public void Client_DamagedFrame_Matched_CompletedFallsBackToMove()
         {
-            // Damaged frame (200 HP) is within the heuristic range.
+            // Damaged frame (200 HP) with an explicit active construction record.
             Spawn(1, 9_000, 2_000, Structure, 113, 200);
             Spawn(2, 1_000, 2_000, Tank, 174, 100);
+            SetConstruction(1);
             Select(2);
             var sink = new CapturingSink();
             Assert.That(
@@ -269,8 +302,10 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Assert.That(sink.Commands[0].Kind, Is.EqualTo(GameCommandType.AssignBuilder));
             Assert.That(sink.Commands[0].Target, Is.EqualTo(new EntityId(1)));
 
-            // 501 HP is outside [1, 500]: the old Move path runs unchanged.
-            Spawn(3, 9_000, 8_000, Structure, 113, ConstructionRegistry.FrameMaximumHealth + 1);
+            // The same blueprint at 500 HP with an operational status is no
+            // longer inferred from health: ordinary Move runs unchanged.
+            Spawn(3, 9_000, 8_000, Structure, 113, ConstructionRegistry.FrameMaximumHealth);
+            SetOperational(3, production: true);
             var moveSink = new CapturingSink();
             Assert.That(
                 _selection.TryIssueCommandAtPointer(
@@ -312,10 +347,12 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                     new WorldPointMm(1_000, 2_000), 500, false, UnitKinds.Infantry, 373),
                 Is.EqualTo(new EntityId(2)));
 
-            // The client world mirrors the same completed 317 at 500 HP: the
-            // heuristic cannot tell it from a frame and issues the attempt.
+            // The client world mirrors the same completed 317 at 500 HP. With
+            // the explicit Operational status the client no longer attempts
+            // AssignBuilder: the ordinary right-click Move is issued instead.
             Spawn(1, 9_000, 2_000, Structure, 317, 500);
             Spawn(2, 1_000, 2_000, Infantry, 373, 100);
+            SetOperational(1);
             Select(2);
 
             var bridge = new ServerBridgeChannel(server);
@@ -326,15 +363,21 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
                     ScreenOfWorld(9_000, 2_000), _projector, server.CurrentTick + 1, sink),
                 Is.True);
 
-            Assert.That(bridge.AssignCalls, Is.EqualTo(1));
-            Assert.That(bridge.LastBuilder, Is.EqualTo(new EntityId(2)));
-            Assert.That(bridge.LastSite, Is.EqualTo(new EntityId(1)));
-            Assert.That(bridge.LastRejection, Is.EqualTo(MatchCommandRejection.ConstructionRejected),
-                "the real server rejects the completed building without changing the world");
-            Assert.That(bridge.Moves, Is.EqualTo(0), "no Move follows the rejected attempt");
-            Assert.That(sink.LastRejection, Is.EqualTo(MatchCommandRejection.ConstructionRejected));
-            Assert.That(sink.AttemptedCount, Is.EqualTo(1));
-            Assert.That(sink.SubmittedCount, Is.EqualTo(0));
+            Assert.That(bridge.AssignCalls, Is.EqualTo(0),
+                "a confirmed completed 317 is not a frame");
+            Assert.That(bridge.Moves, Is.EqualTo(1),
+                "ordinary right-click behaviour is preserved for an operational building");
+            Assert.That(server.Construction.TryGetBuilderActivity(2, out _), Is.False);
+            Assert.That(server.Economy.GetCredits(LocalPlayer), Is.EqualTo(creditsBefore));
+
+            // Server-side defence stays in place separately: a forced
+            // AssignBuilder for the completed 317 is still rejected without
+            // mutating the world.
+            var forced = server.TryOrderAssignBuilder(
+                new CommandHeader(LocalPlayer, 2, server.CurrentTick + 1, GameCommandType.AssignBuilder),
+                new EntityId(2), new EntityId(1));
+            Assert.That(forced, Is.EqualTo(MatchCommandRejection.ConstructionRejected),
+                "the server refuses a forced AssignBuilder on a completed building");
             Assert.That(server.Construction.TryGetBuilderActivity(2, out _), Is.False);
             Assert.That(server.Economy.GetCredits(LocalPlayer), Is.EqualTo(creditsBefore));
         }
@@ -351,6 +394,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Spawn(4, 3_000, 2_000, Infantry, 373, 100);
             Spawn(6, 5_000, 2_000, Infantry, 373, 100);
             Spawn(7, 1_000, 8_000, Scout, 105, 100); // non-builder in the mixed group
+            SetConstruction(1);
             Select(7, 6, 2, 4);
             KillForTest(6); // a selected builder that dies before the click
             // AddSelected enforced ownership/liveness; the dead worker stays in
@@ -393,6 +437,7 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
             Spawn(2, 1_000, 2_000, Tank, 174, 100);
             Spawn(3, 5_000, 2_000, Tank, 174, 100, Enemy);
             Spawn(4, 1_000, 8_000, Scout, 105, 100);
+            SetConstruction(1);
             Select(2);
 
             // Enemy right-click stays Attack.
@@ -434,6 +479,31 @@ namespace GlobalFront.Tests.EditMode.Client.Presentation
         // ------------------------------------------------------------------
         // Doubles
         // ------------------------------------------------------------------
+
+        private sealed class TestPlayerStateView : IOwnedPlayerStateView
+        {
+            public TestPlayerStateView(PlayerId player)
+            {
+                Player = player;
+            }
+
+            public readonly Dictionary<ulong, PlayerConstructionDigestEntry> Constructions =
+                new Dictionary<ulong, PlayerConstructionDigestEntry>();
+            public readonly Dictionary<ulong, PlayerQueueDigestEntry> Digests =
+                new Dictionary<ulong, PlayerQueueDigestEntry>();
+
+            public bool HasState => true;
+            public ulong Tick => 100;
+            public PlayerId Player { get; }
+
+            public bool IsFreshAt(ulong worldTick) => true;
+
+            public bool TryGetDigest(EntityId entity, out PlayerQueueDigestEntry entry) =>
+                Digests.TryGetValue(entity.Value, out entry);
+
+            public bool TryGetConstruction(EntityId entity, out PlayerConstructionDigestEntry entry) =>
+                Constructions.TryGetValue(entity.Value, out entry);
+        }
 
         private sealed class TestProjector : IUnitPointerProjector
         {

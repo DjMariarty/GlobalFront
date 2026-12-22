@@ -32,6 +32,11 @@ namespace GlobalFront.Client.UI
         /// <summary>Highest percentage with its own cached string.</summary>
         public const int MaxCachedPercent = 100;
 
+        /// <summary>Highest construction per-mille with its own cached string.</summary>
+        public const int MaxCachedMilli = 1000;
+
+        private static readonly string[] MilliProgress = BuildMilliProgress();
+
         /// <summary>Shown instead of a number above <see cref="MaxCachedCount"/>.</summary>
         public const string SaturatedCount = "512+";
 
@@ -74,6 +79,22 @@ namespace GlobalFront.Client.UI
         public static string Health(int quantisedPercent) =>
             quantisedPercent < 0 ? NotAvailable : Percent(quantisedPercent);
 
+        /// <summary>
+        /// Cached exact construction progress readout ("N/1000") for a
+        /// per-mille value clamped into [0..999] for active sites.
+        /// </summary>
+        public static string Progress(int progressMilli)
+        {
+            if (progressMilli <= 0)
+            {
+                return MilliProgress[0];
+            }
+
+            return progressMilli < MilliProgress.Length
+                ? MilliProgress[progressMilli]
+                : MilliProgress[MilliProgress.Length - 1];
+        }
+
         /// <summary>A kind's display name, or <see cref="NotAvailable"/> for a kind with no catalog row.</summary>
         public static string KindName(byte kind, IUnitCatalog catalog)
         {
@@ -102,6 +123,17 @@ namespace GlobalFront.Client.UI
             for (var value = 0; value < table.Length; value++)
             {
                 table[value] = value + "%";
+            }
+
+            return table;
+        }
+
+        private static string[] BuildMilliProgress()
+        {
+            var table = new string[MaxCachedMilli + 1];
+            for (var value = 0; value < table.Length; value++)
+            {
+                table[value] = value + "/1000";
             }
 
             return table;
@@ -144,9 +176,11 @@ namespace GlobalFront.Client.UI
         private int _healthPercent = -1;
         private GameCommandType _lastCommandKind = GameCommandType.None;
         private MatchCommandRejection _lastRejection = MatchCommandRejection.None;
+        private GlobalFront.Server.Sessions.SessionRejection _lastSessionRejection;
+        private CommandOutcomeState _lastOutcome = CommandOutcomeState.None;
         private int _submittedCommandCount;
         private int _rejectedCommandCount;
-        private int _lastObservedAttemptCount;
+        private int _lastObservedRevision = -1;
         private UnitCommandChannelSink _lastObservedSink;
         private bool _hasCommandFeedback;
 
@@ -223,10 +257,16 @@ namespace GlobalFront.Client.UI
         /// <summary>Rejection the authoritative side returned for it, if the sink reported one.</summary>
         public MatchCommandRejection LastRejection => _lastRejection;
 
-        /// <summary>Orders accepted since the channel was opened.</summary>
+        /// <summary>Exact session-gate reason when the refusal was session-level.</summary>
+        public GlobalFront.Server.Sessions.SessionRejection LastSessionRejection => _lastSessionRejection;
+
+        /// <summary>Five-state honest outcome of the newest order attempt.</summary>
+        public CommandOutcomeState LastOutcome => _lastOutcome;
+
+        /// <summary>Orders handed off into the channel (Issued), not confirmations.</summary>
         public int SubmittedCommandCount => _submittedCommandCount;
 
-        /// <summary>Orders the sink reported back as rejected.</summary>
+        /// <summary>Unique refusals; Unknown timeouts/disconnects are not counted here.</summary>
         public int RejectedCommandCount => _rejectedCommandCount;
 
         // --------------------------------------------------------------- display text
@@ -367,40 +407,45 @@ namespace GlobalFront.Client.UI
             }
 
             // A channel swap — a reconnect, a host migration, a test handing the panel a
-            // fresh session — starts the order history again from nothing. Attempted
-            // counts alone decide "a new order happened", and two sinks can agree on that
-            // number while disagreeing on what the order was, which would leave the panel
-            // reporting the previous session's result.
+            // fresh session — starts the order history again from nothing. The sink's
+            // revision changes on every visible event (submit, ACK, timeout,
+            // disconnect), so an asynchronous answer updates the HUD without another
+            // command ever being issued; two sinks cannot alias each other's state.
             if (!ReferenceEquals(feedback, _lastObservedSink))
             {
                 _lastObservedSink = feedback;
-                _lastObservedAttemptCount = 0;
+                _lastObservedRevision = -1;
                 _lastCommandKind = GameCommandType.None;
                 _lastRejection = MatchCommandRejection.None;
+                _lastSessionRejection = GlobalFront.Server.Sessions.SessionRejection.None;
+                _lastOutcome = CommandOutcomeState.None;
                 _hasCommandFeedback = false;
             }
 
-            var attempted = feedback.AttemptedCount;
-            if (attempted != _lastObservedAttemptCount)
+            var revision = feedback.OutcomeRevision;
+            if (revision != _lastObservedRevision)
             {
-                _lastObservedAttemptCount = attempted;
-                _lastCommandKind = feedback.LastKind;
-                _lastRejection = feedback.LastRejection;
-                _hasCommandFeedback = true;
-                if (_lastRejection != MatchCommandRejection.None)
+                _lastObservedRevision = revision;
+                if (feedback.AttemptedCount > 0)
                 {
-                    _rejectedCommandCount++;
+                    _lastCommandKind = feedback.LastKind;
+                    _lastRejection = feedback.LastRejection;
+                    _lastSessionRejection = feedback.LastSessionRejection;
+                    _lastOutcome = feedback.LastOutcome;
+                    _hasCommandFeedback = true;
                 }
             }
 
             _submittedCommandCount = feedback.SubmittedCount;
+            _rejectedCommandCount = feedback.RejectedCount;
         }
 
         /// <summary>Text for the last order: its kind, or "none" when nothing has been issued.</summary>
         public string CommandText => TacticalHudText.ForCommand(_lastCommandKind);
 
-        /// <summary>Text for the last order's outcome.</summary>
-        public string RejectionText => TacticalHudText.ForRejection(_lastRejection, _hasCommandFeedback);
+        /// <summary>Text for the last order's honest five-state outcome.</summary>
+        public string RejectionText => TacticalHudText.ForOutcome(
+            _lastOutcome, _lastRejection, _lastSessionRejection, _hasCommandFeedback);
 
         /// <summary>Accepted orders, from the cached number table.</summary>
         public string SubmittedCommandText =>
@@ -469,11 +514,67 @@ namespace GlobalFront.Client.UI
             "Wrong faction",     // FactionMismatch (20)
         };
 
+        private static readonly string[] SessionRejectionNames =
+        {
+            "Session rejected", // SessionRejection.None (0) fallback
+            "Bad session",      // UnknownSession (1)
+            "Session closed",   // SessionClosed (2)
+            "No session",       // SessionNotConnected (3)
+            "No match",         // NoBoundMatch (4)
+            "Wrong player",     // PlayerMismatch (5)
+            "Match paused",     // MatchNotRunning (6)
+        };
+
         private const string Unrecognised = "Unrecognised";
 
         /// <summary>Display wording for an order kind.</summary>
         public static string ForCommand(GameCommandType kind) =>
             (int)kind >= 0 && (int)kind < CommandNames.Length ? CommandNames[(int)kind] : Unrecognised;
+
+        /// <summary>Display wording for a session-gate refusal reason.</summary>
+        public static string ForSessionRejection(GlobalFront.Server.Sessions.SessionRejection rejection)
+        {
+            var index = (int)rejection;
+            return index > 0 && index < SessionRejectionNames.Length
+                ? SessionRejectionNames[index]
+                : SessionRejectionNames[0];
+        }
+
+        /// <summary>
+        /// Display wording for the five-state outcome. Session refusal reason
+        /// wins over the collapsed match code; a real match rejection shows its
+        /// own code; Unknown never borrows the Rejected wording.
+        /// </summary>
+        public static string ForOutcome(
+            CommandOutcomeState outcome,
+            MatchCommandRejection rejection,
+            GlobalFront.Server.Sessions.SessionRejection sessionRejection,
+            bool hasCommand)
+        {
+            if (!hasCommand)
+            {
+                return NoCommand;
+            }
+
+            switch (outcome)
+            {
+                case CommandOutcomeState.Sent:
+                    return "Sent";
+                case CommandOutcomeState.Accepted:
+                    return "Accepted";
+                case CommandOutcomeState.Unknown:
+                    return "Unknown";
+                case CommandOutcomeState.Rejected:
+                    if (sessionRejection != GlobalFront.Server.Sessions.SessionRejection.None)
+                    {
+                        return ForSessionRejection(sessionRejection);
+                    }
+
+                    return ForRejection(rejection, hasCommand: true);
+                default:
+                    return ForRejection(rejection, hasCommand: true);
+            }
+        }
 
         /// <summary>
         /// Display wording for an order's outcome. Says

@@ -250,7 +250,8 @@ namespace GlobalFront.Tests.EditMode.Client
             Assert.That(menu.Build(), Is.True);
             menu.Configure(_catalog, selection, sink);
 
-            menu.Sync(true, new EntityId(77), FactoryBlueprint, health: 2500, credits: 10_000,
+            menu.Sync(true, new EntityId(77), FactoryBlueprint,
+                OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
             menu.RequestedTick = 5;
 
