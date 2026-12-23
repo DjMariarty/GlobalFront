@@ -41,6 +41,14 @@ namespace GlobalFront.Core.Economy
 
         private readonly int[] _dockWaitingCounts;
 
+        /// <summary>
+        /// Audit finding 11 follow-up: tick-start positions of the harvesters
+        /// in canonical order. A retarget caused by another harvester in the
+        /// same AdvanceTick pass must choose from the actual (roster-synced)
+        /// point, never from a predicted step that has not been applied yet.
+        /// </summary>
+        private readonly WorldPointMm[] _harvesterTickStartPositions;
+
         private readonly int _dockSlotStride;
 
         private readonly int _dockWaitingStride;
@@ -70,6 +78,7 @@ namespace GlobalFront.Core.Economy
             _dockSlots = new ulong[SimulationConstants.MaxSupplyDocks * _dockSlotStride];
             _dockWaiting = new WaitingEntry[SimulationConstants.MaxSupplyDocks * _dockWaitingStride];
             _dockWaitingCounts = new int[SimulationConstants.MaxSupplyDocks];
+            _harvesterTickStartPositions = new WorldPointMm[SimulationConstants.MaxHarvesters];
         }
 
         public int DockCount => _dockCount;
@@ -214,7 +223,7 @@ namespace GlobalFront.Core.Economy
 
             _harvesters[insertIndex] = new HarvesterRecord(
                 entityId, owner, position, speedMmPerTick, capacityDollars,
-                0, HarvesterState.Idle, 0, 0, 0);
+                0, HarvesterState.Idle, 0, 0, 0, false, false, default);
             _harvesterCount++;
             rejection = EconomyRegistrationRejection.None;
             return true;
@@ -240,12 +249,20 @@ namespace GlobalFront.Core.Economy
                 RemoveDockAt(dockIndex);
                 for (int i = 0; i < _harvesterCount; i++)
                 {
-                    if (_harvesters[i].TargetDockId == entityId &&
-                        _harvesters[i].State != HarvesterState.Idle &&
-                        _harvesters[i].State != HarvesterState.ToCenter)
+                    HarvesterRecord harvester = _harvesters[i];
+                    if (harvester.ManualControl || harvester.TargetDockId != entityId)
                     {
-                        _harvesters[i] = _harvesters[i].With(
-                            HarvesterState.Idle, _harvesters[i].Position, _harvesters[i].CarriedDollars, 0, 0, 0);
+                        continue;
+                    }
+
+                    if (harvester.State == HarvesterState.ToDock ||
+                        harvester.State == HarvesterState.WaitSlot ||
+                        harvester.State == HarvesterState.Loading)
+                    {
+                        // Audit finding 11: a removed dock releases its slots and
+                        // queue (RemoveDockAt) and every bound harvester seeks the
+                        // nearest remaining non-empty dock, or idles with cargo kept.
+                        _harvesters[i] = RetargetAfterDockLoss(harvester, harvester.Position);
                     }
                 }
 
@@ -439,20 +456,187 @@ namespace GlobalFront.Core.Economy
             return _harvesterCount;
         }
 
+        /// <summary>
+        /// Audit finding 11: feeds the authoritative roster positions into the
+        /// registry before the FSM advances. The registry never writes the
+        /// authoritative position back; it only mirrors it so FSM decisions
+        /// (arrival, retargeting) see the server-owned truth. Unknown ids are
+        /// ignored; zero-GC.
+        /// </summary>
+        public void SyncHarvesterPositions(ReadOnlySpan<HarvesterSyncEntry> positions)
+        {
+            for (int i = 0; i < positions.Length; i++)
+            {
+                int index = IndexOfHarvester(positions[i].EntityId);
+                if (index >= 0)
+                {
+                    _harvesters[index] = _harvesters[index].WithPosition(positions[i].Position);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Audit finding 11: copies the automatic movement request produced by
+        /// the last <see cref="AdvanceTick"/> call. HasAutoMoveTarget is true
+        /// only on ticks where the FSM takes a movement step; the server arms
+        /// <c>UnitRecord.HasMoveTarget/MoveTarget</c> from it and performs the
+        /// actual step in <c>MoveUnits</c>. Zero-GC.
+        /// </summary>
+        public int CopyHarvesterMoveTargets(Span<HarvesterMoveTargetEntry> destination)
+        {
+            if (destination.Length < _harvesterCount)
+            {
+                throw new ArgumentException(
+                    $"Destination span holds {destination.Length} entries, registry has {_harvesterCount} harvesters.",
+                    nameof(destination));
+            }
+
+            for (int index = 0; index < _harvesterCount; index++)
+            {
+                HarvesterRecord record = _harvesters[index];
+                destination[index] = new HarvesterMoveTargetEntry(
+                    record.EntityId, record.HasAutoMoveTarget, record.AutoMoveTarget);
+            }
+
+            return _harvesterCount;
+        }
+
+        /// <summary>
+        /// Audit finding 11: player Move/Stop/Attack intercepts the economy FSM
+        /// at command execution time. A Loading harvester releases its dock
+        /// slot (promoting the queue head), a WaitSlot harvester leaves the
+        /// queue with order preserved, the loading timer is cancelled and the
+        /// cargo is kept. The harvester parks in Idle under manual control.
+        /// Returns true when the id is a registered harvester.
+        /// </summary>
+        public bool TryBeginManualControl(ulong entityId)
+        {
+            int index = IndexOfHarvester(entityId);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            HarvesterRecord harvester = _harvesters[index];
+            if (harvester.ManualControl)
+            {
+                return true;
+            }
+
+            if (harvester.State == HarvesterState.Loading)
+            {
+                int dockIndex = IndexOfDock(harvester.TargetDockId);
+                if (dockIndex >= 0)
+                {
+                    FreeSlot(dockIndex, harvester.EntityId);
+                    PromoteQueueHeads(dockIndex);
+                }
+            }
+            else if (harvester.State == HarvesterState.WaitSlot)
+            {
+                int dockIndex = IndexOfDock(harvester.TargetDockId);
+                if (dockIndex >= 0)
+                {
+                    RemoveWaitingEntryFor(dockIndex, harvester.EntityId);
+                }
+            }
+
+            _harvesters[index] = harvester
+                .WithManualControl(true)
+                .With(HarvesterState.Idle, harvester.Position, harvester.CarriedDollars, 0, 0, 0);
+            return true;
+        }
+
+        /// <summary>
+        /// Audit finding 11: called when a manual Move (or the post-RallyPoint
+        /// march) finishes at <paramref name="position"/>. The harvester returns
+        /// to autonomous harvesting only when the destination is inside the
+        /// economy interaction radius of a live non-empty dock (no cargo) or a
+        /// live friendly supply center (with cargo). A stop far away stays
+        /// under manual control indefinitely. Returns true when re-enabled.
+        /// </summary>
+        public bool TryResumeAfterManualMove(ulong entityId, WorldPointMm position)
+        {
+            int index = IndexOfHarvester(entityId);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            HarvesterRecord harvester = _harvesters[index];
+            if (!harvester.ManualControl)
+            {
+                return false;
+            }
+
+            HarvesterRecord positioned = harvester.WithPosition(position);
+            bool canResume = false;
+            if (positioned.CarriedDollars > 0)
+            {
+                for (int i = 0; i < _centerCount; i++)
+                {
+                    if (_centers[i].Owner.Value == positioned.Owner.Value &&
+                        CombatMath.IsWithinRange(
+                            position, _centers[i].Position, SimulationConstants.DefaultEconomyInteractionRadiusMm))
+                    {
+                        canResume = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < _dockCount; i++)
+                {
+                    if (_docks[i].RemainingDollars > 0 &&
+                        CombatMath.IsWithinRange(
+                            position, _docks[i].Position, SimulationConstants.DefaultEconomyInteractionRadiusMm))
+                    {
+                        canResume = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!canResume)
+            {
+                _harvesters[index] = positioned;
+                return false;
+            }
+
+            _harvesters[index] = positioned
+                .WithManualControl(false)
+                .With(HarvesterState.Idle, position, positioned.CarriedDollars, 0, 0, 0);
+            return true;
+        }
+
         // ------------------------------------------------------------------
         // per-tick advance
         // ------------------------------------------------------------------
 
         /// <summary>
         /// Advances every harvester one tick in canonical EntityId order.
-        /// Zero-GC: fixed arrays, for-loops, no allocations.
+        /// Zero-GC: fixed arrays, for-loops, no allocations. Harvesters under
+        /// manual control are parked: their state, cargo and bindings stay
+        /// untouched until the order completes or is replaced.
         /// </summary>
         public void AdvanceTick()
         {
             _tick++;
             for (int index = 0; index < _harvesterCount; index++)
             {
-                HarvesterRecord harvester = _harvesters[index];
+                _harvesterTickStartPositions[index] = _harvesters[index].Position;
+            }
+
+            for (int index = 0; index < _harvesterCount; index++)
+            {
+                HarvesterRecord harvester = _harvesters[index].WithAutoMove(false, default);
+                if (harvester.ManualControl)
+                {
+                    _harvesters[index] = harvester;
+                    continue;
+                }
+
                 switch (harvester.State)
                 {
                     case HarvesterState.Idle:
@@ -513,7 +697,9 @@ namespace GlobalFront.Core.Economy
 
         private HarvesterRecord AdvanceIdle(HarvesterRecord harvester)
         {
-            // Cargo first: deliver before topping up.
+            // Cargo first: deliver before topping up. Without a friendly center
+            // the loaded harvester waits in Idle with its cargo preserved until
+            // a center appears (audit finding 11).
             if (harvester.CarriedDollars > 0)
             {
                 int centerIndex = FindNearestFriendlyCenter(harvester);
@@ -523,6 +709,8 @@ namespace GlobalFront.Core.Economy
                         HarvesterState.ToCenter, harvester.Position, harvester.CarriedDollars,
                         0, _centers[centerIndex].EntityId, 0);
                 }
+
+                return harvester;
             }
 
             int dockIndex = FindNearestNonEmptyDock(harvester);
@@ -533,7 +721,7 @@ namespace GlobalFront.Core.Economy
                     _docks[dockIndex].EntityId, 0, 0);
             }
 
-            return harvester; // every dock is depleted (or no center for the cargo)
+            return harvester; // every dock is depleted
         }
 
         private HarvesterRecord AdvanceToDock(HarvesterRecord harvester)
@@ -556,14 +744,20 @@ namespace GlobalFront.Core.Economy
 
             DockRecord dock = _docks[dockIndex];
             WorldPointMm position = harvester.Position;
+            bool moved = false;
+            WorldPointMm moveTarget = default;
             if (position.X != dock.Position.X || position.Z != dock.Position.Z)
             {
+                moveTarget = dock.Position;
+                moved = true;
                 position = PlanarMovement.StepTowards(position, dock.Position, harvester.SpeedMmPerTick);
             }
 
             if (!CombatMath.IsWithinRange(position, dock.Position, SimulationConstants.DefaultEconomyInteractionRadiusMm))
             {
-                return harvester.With(HarvesterState.ToDock, position, harvester.CarriedDollars, dock.EntityId, 0, 0);
+                return harvester.With(
+                    HarvesterState.ToDock, position, harvester.CarriedDollars, dock.EntityId, 0, 0,
+                    moved, moveTarget);
             }
 
             if (dock.RemainingDollars == 0)
@@ -572,12 +766,14 @@ namespace GlobalFront.Core.Economy
                 dockIndex = FindNearestNonEmptyDock(harvester);
                 if (dockIndex < 0)
                 {
-                    return harvester.With(HarvesterState.Idle, position, harvester.CarriedDollars, 0, 0, 0);
+                    return harvester.With(
+                        HarvesterState.Idle, position, harvester.CarriedDollars, 0, 0, 0,
+                        moved, moveTarget);
                 }
 
                 return harvester.With(
                     HarvesterState.ToDock, position, harvester.CarriedDollars,
-                    _docks[dockIndex].EntityId, 0, 0);
+                    _docks[dockIndex].EntityId, 0, 0, moved, moveTarget);
             }
 
             int freeSlot = FindFreeSlot(dockIndex);
@@ -586,7 +782,8 @@ namespace GlobalFront.Core.Economy
                 _dockSlots[dockIndex * _dockSlotStride + freeSlot] = harvester.EntityId;
                 return harvester.With(
                     HarvesterState.Loading, position, harvester.CarriedDollars,
-                    dock.EntityId, 0, SimulationConstants.DefaultLoadingDurationTicks);
+                    dock.EntityId, 0, SimulationConstants.DefaultLoadingDurationTicks,
+                    moved, moveTarget);
             }
 
             int waitingCount = _dockWaitingCounts[dockIndex];
@@ -603,7 +800,9 @@ namespace GlobalFront.Core.Economy
                 // position frees up. Deterministic and bounded.
             }
 
-            return harvester.With(HarvesterState.WaitSlot, position, harvester.CarriedDollars, dock.EntityId, 0, 0);
+            return harvester.With(
+                HarvesterState.WaitSlot, position, harvester.CarriedDollars, dock.EntityId, 0, 0,
+                moved, moveTarget);
         }
 
         private HarvesterRecord AdvanceLoading(HarvesterRecord harvester)
@@ -631,7 +830,17 @@ namespace GlobalFront.Core.Economy
             int carried = harvester.CarriedDollars + take;
 
             FreeSlot(dockIndex, harvester.EntityId);
-            PromoteQueueHeads(dockIndex);
+            if (dock.RemainingDollars == 0)
+            {
+                // Audit finding 11: the dock is exhausted — release every other
+                // occupied slot/queue entry and retarget those harvesters instead
+                // of promoting them onto an empty dock.
+                ReleaseDepletedDockBindings(dockIndex, harvester.EntityId);
+            }
+            else
+            {
+                PromoteQueueHeads(dockIndex);
+            }
 
             if (carried > 0)
             {
@@ -646,7 +855,17 @@ namespace GlobalFront.Core.Economy
                 return harvester.With(HarvesterState.Idle, harvester.Position, carried, 0, 0, 0);
             }
 
-            // Nothing to take (dock emptied between cycles): re-seek from Idle.
+            // Nothing to take (dock emptied between cycles): find another dock or idle.
+            if (dock.RemainingDollars == 0)
+            {
+                int nextDock = FindNearestNonEmptyDock(harvester);
+                if (nextDock >= 0)
+                {
+                    return harvester.With(
+                        HarvesterState.ToDock, harvester.Position, 0, _docks[nextDock].EntityId, 0, 0);
+                }
+            }
+
             return harvester.With(HarvesterState.Idle, harvester.Position, carried, 0, 0, 0);
         }
 
@@ -669,14 +888,20 @@ namespace GlobalFront.Core.Economy
 
             CenterRecord center = _centers[centerIndex];
             WorldPointMm position = harvester.Position;
+            bool moved = false;
+            WorldPointMm moveTarget = default;
             if (position.X != center.Position.X || position.Z != center.Position.Z)
             {
+                moveTarget = center.Position;
+                moved = true;
                 position = PlanarMovement.StepTowards(position, center.Position, harvester.SpeedMmPerTick);
             }
 
             if (!CombatMath.IsWithinRange(position, center.Position, SimulationConstants.DefaultEconomyInteractionRadiusMm))
             {
-                return harvester.With(HarvesterState.ToCenter, position, harvester.CarriedDollars, 0, center.EntityId, 0);
+                return harvester.With(
+                    HarvesterState.ToCenter, position, harvester.CarriedDollars, 0, center.EntityId, 0,
+                    moved, moveTarget);
             }
 
             // Unload: instant (0 ticks). Saturating credit add, income recorded.
@@ -685,16 +910,20 @@ namespace GlobalFront.Core.Economy
             int dockIndex = IndexOfDock(harvester.TargetDockId);
             if (dockIndex >= 0 && _docks[dockIndex].RemainingDollars > 0)
             {
-                return harvester.With(HarvesterState.ToDock, position, 0, harvester.TargetDockId, 0, 0);
+                return harvester.With(
+                    HarvesterState.ToDock, position, 0, harvester.TargetDockId, 0, 0,
+                    moved, moveTarget);
             }
 
             dockIndex = FindNearestNonEmptyDock(harvester);
             if (dockIndex >= 0)
             {
-                return harvester.With(HarvesterState.ToDock, position, 0, _docks[dockIndex].EntityId, 0, 0);
+                return harvester.With(
+                    HarvesterState.ToDock, position, 0, _docks[dockIndex].EntityId, 0, 0,
+                    moved, moveTarget);
             }
 
-            return harvester.With(HarvesterState.Idle, position, 0, 0, 0, 0);
+            return harvester.With(HarvesterState.Idle, position, 0, 0, 0, 0, moved, moveTarget);
         }
 
         // ------------------------------------------------------------------
@@ -809,6 +1038,74 @@ namespace GlobalFront.Core.Economy
                     return;
                 }
             }
+        }
+
+        /// <summary>
+        /// Audit finding 11: an exhausted dock frees its whole slot block and
+        /// waiting queue; every other harvester bound to it (including queue
+        /// overflow waiters and incoming ToDock haulers) is retargeted to the
+        /// nearest remaining non-empty dock, or idles with its cargo preserved.
+        /// </summary>
+        private void ReleaseDepletedDockBindings(int dockIndex, ulong exceptEntityId)
+        {
+            ulong dockEntityId = _docks[dockIndex].EntityId;
+            int slotBase = dockIndex * _dockSlotStride;
+            for (int slot = 0; slot < _dockSlotStride; slot++)
+            {
+                _dockSlots[slotBase + slot] = 0;
+            }
+
+            int waitingBase = dockIndex * _dockWaitingStride;
+            for (int entry = 0; entry < _dockWaitingStride; entry++)
+            {
+                _dockWaiting[waitingBase + entry] = default;
+            }
+
+            _dockWaitingCounts[dockIndex] = 0;
+
+            for (int i = 0; i < _harvesterCount; i++)
+            {
+                HarvesterRecord harvester = _harvesters[i];
+                if (harvester.EntityId == exceptEntityId ||
+                    harvester.ManualControl ||
+                    harvester.TargetDockId != dockEntityId)
+                {
+                    continue;
+                }
+
+                if (harvester.State == HarvesterState.ToDock ||
+                    harvester.State == HarvesterState.WaitSlot ||
+                    harvester.State == HarvesterState.Loading)
+                {
+                    _harvesters[i] = RetargetAfterDockLoss(harvester, _harvesterTickStartPositions[i]);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Audit finding 11 follow-up: picks the replacement destination from
+        /// the harvester's actual tick-start position. A step predicted earlier
+        /// in this AdvanceTick pass is cancelled together with the old auto
+        /// target, so the record, the mirror and the roster all stay on the
+        /// same point; a harvester not yet processed this tick keeps that point
+        /// and may take its single step toward the new dock below.
+        /// </summary>
+        private HarvesterRecord RetargetAfterDockLoss(HarvesterRecord harvester, WorldPointMm actualPosition)
+        {
+            HarvesterRecord anchored = harvester.WithPosition(actualPosition);
+            if (anchored.CarriedDollars > 0)
+            {
+                return RetargetToNearestCenterOrIdle(anchored);
+            }
+
+            int dockIndex = FindNearestNonEmptyDock(anchored);
+            if (dockIndex >= 0)
+            {
+                return anchored.With(
+                    HarvesterState.ToDock, actualPosition, 0, _docks[dockIndex].EntityId, 0, 0);
+            }
+
+            return anchored.With(HarvesterState.Idle, actualPosition, 0, 0, 0, 0);
         }
 
         // ------------------------------------------------------------------
@@ -1094,7 +1391,10 @@ namespace GlobalFront.Core.Economy
                 HarvesterState state,
                 ulong targetDockId,
                 ulong targetCenterId,
-                int loadingTicksRemaining)
+                int loadingTicksRemaining,
+                bool manualControl,
+                bool hasAutoMoveTarget,
+                WorldPointMm autoMoveTarget)
             {
                 EntityId = entityId;
                 Owner = owner;
@@ -1106,6 +1406,9 @@ namespace GlobalFront.Core.Economy
                 TargetDockId = targetDockId;
                 TargetCenterId = targetCenterId;
                 LoadingTicksRemaining = loadingTicksRemaining;
+                ManualControl = manualControl;
+                HasAutoMoveTarget = hasAutoMoveTarget;
+                AutoMoveTarget = autoMoveTarget;
             }
 
             public ulong EntityId { get; }
@@ -1128,17 +1431,50 @@ namespace GlobalFront.Core.Economy
 
             public int LoadingTicksRemaining { get; }
 
+            public bool ManualControl { get; }
+
+            public bool HasAutoMoveTarget { get; }
+
+            public WorldPointMm AutoMoveTarget { get; }
+
             public HarvesterRecord With(
                 HarvesterState state,
                 WorldPointMm position,
                 int carriedDollars,
                 ulong targetDockId,
                 ulong targetCenterId,
-                int loadingTicksRemaining)
+                int loadingTicksRemaining,
+                bool hasAutoMoveTarget = false,
+                WorldPointMm autoMoveTarget = default)
             {
                 return new HarvesterRecord(
                     EntityId, Owner, position, SpeedMmPerTick, CapacityDollars, carriedDollars,
-                    state, targetDockId, targetCenterId, loadingTicksRemaining);
+                    state, targetDockId, targetCenterId, loadingTicksRemaining,
+                    ManualControl, hasAutoMoveTarget, autoMoveTarget);
+            }
+
+            public HarvesterRecord WithPosition(WorldPointMm position)
+            {
+                return new HarvesterRecord(
+                    EntityId, Owner, position, SpeedMmPerTick, CapacityDollars, CarriedDollars,
+                    State, TargetDockId, TargetCenterId, LoadingTicksRemaining,
+                    ManualControl, HasAutoMoveTarget, AutoMoveTarget);
+            }
+
+            public HarvesterRecord WithManualControl(bool manualControl)
+            {
+                return new HarvesterRecord(
+                    EntityId, Owner, Position, SpeedMmPerTick, CapacityDollars, CarriedDollars,
+                    State, TargetDockId, TargetCenterId, LoadingTicksRemaining,
+                    manualControl, HasAutoMoveTarget, AutoMoveTarget);
+            }
+
+            public HarvesterRecord WithAutoMove(bool hasAutoMoveTarget, WorldPointMm autoMoveTarget)
+            {
+                return new HarvesterRecord(
+                    EntityId, Owner, Position, SpeedMmPerTick, CapacityDollars, CarriedDollars,
+                    State, TargetDockId, TargetCenterId, LoadingTicksRemaining,
+                    ManualControl, hasAutoMoveTarget, autoMoveTarget);
             }
         }
 

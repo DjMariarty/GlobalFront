@@ -170,4 +170,28 @@ namespace GlobalFront.Core.Economy
 
         public WorldPointMm Position { get; }
     }
+
+    /// <summary>
+    /// One harvester's automatic movement request for the current tick (audit
+    /// finding 11). The registry predicts one movement step for its FSM so
+    /// state transitions stay on the canonical tick, but the authoritative
+    /// position is owned by the server's <c>UnitRecord.Position</c>:
+    /// <c>MoveUnits</c> performs the actual single step toward
+    /// <see cref="AutoMoveTarget"/> only when it is not under a manual order.
+    /// </summary>
+    public readonly struct HarvesterMoveTargetEntry
+    {
+        public HarvesterMoveTargetEntry(ulong entityId, bool hasAutoMoveTarget, WorldPointMm autoMoveTarget)
+        {
+            EntityId = entityId;
+            HasAutoMoveTarget = hasAutoMoveTarget;
+            AutoMoveTarget = autoMoveTarget;
+        }
+
+        public ulong EntityId { get; }
+
+        public bool HasAutoMoveTarget { get; }
+
+        public WorldPointMm AutoMoveTarget { get; }
+    }
 }

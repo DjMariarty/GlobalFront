@@ -452,6 +452,10 @@ namespace GlobalFront.Server
         private readonly HarvesterSyncEntry[] _harvesterSyncScratch =
             new HarvesterSyncEntry[SimulationConstants.MaxHarvesters];
 
+        /// <summary>Scratch for the per-tick auto-move requests (audit finding 11); pre-allocated once (zero-GC tick).</summary>
+        private readonly HarvesterMoveTargetEntry[] _harvesterMoveTargetScratch =
+            new HarvesterMoveTargetEntry[SimulationConstants.MaxHarvesters];
+
         /// <summary>
         /// Single roster adapter the secondary economy probes through; built in
         /// the constructor (never per tick) so the hot path stays allocation-free.
@@ -713,6 +717,30 @@ namespace GlobalFront.Server
             /// Natural eviction happens at DeathTick + CorpseRetentionTicks.
             /// </summary>
             public ulong DeathTick;
+
+            /// <summary>
+            /// Audit finding 11 (P1): true while the current <see cref="MoveTarget"/>
+            /// was armed by the supply economy auto-movement. Letting the economy
+            /// clear or replace only its own target keeps manual Move/Rally orders
+            /// authoritative.
+            /// </summary>
+            public bool EconomyAutoMoveActive;
+
+            /// <summary>
+            /// Audit finding 11 (P1): true while a manual Move/Stop/Attack or a
+            /// factory RallyPoint suspended this harvester's economy FSM. Cleared
+            /// only when an explicit Move/Rally march finishes near a live
+            /// dock/center; a lost Attack target keeps manual control.
+            /// </summary>
+            public bool HarvesterManualOrder;
+
+            /// <summary>
+            /// Audit finding 11 follow-up: true only while the current manual
+            /// order is an explicit Move or a factory RallyPoint march. Attack
+            /// pursuit reuses <see cref="MoveTarget"/> for the last known point
+            /// but must never trigger the Move-completion harvesting resume.
+            /// </summary>
+            public bool HarvesterManualMove;
         }
 
         /// <summary>
@@ -1324,7 +1352,10 @@ namespace GlobalFront.Server
                 Combat = new CombatantState(entity, owner, stats),
                 Position = position,
                 SpeedMmPerTick = speedMmPerTick,
-                AutoAcquireEnemies = autoAcquire,
+                // Audit finding 11: harvesters never auto-acquire — a spontaneous
+                // pursuit must not interrupt auto-harvesting or move a stopped
+                // truck. Manual Attack still arms a target explicitly.
+                AutoAcquireEnemies = autoAcquire && unitKind != UnitKinds.Harvester,
                 UnitKind = unitKind,
                 BlueprintId = blueprintId
             };
@@ -1758,19 +1789,20 @@ namespace GlobalFront.Server
         /// </summary>
         /// <summary>
         /// Per-tick economy phase (Step 5.4.2, RND §1.6): accruals and
-        /// harvester steps run before general movement. Order inside the
-        /// phase: secondary sources advance (derricks, income buildings,
-        /// hackers), then the harvester FSM, then registry-owned harvester
-        /// positions are mirrored into the roster so harvester movement
-        /// replicates to clients. Dead supply entities never reach this phase:
-        /// the unified death-cleanup sweep (audit finding 04) already
+        /// harvester FSM states run before general movement. Audit finding 11
+        /// (P1): the phase no longer writes harvester positions — the single
+        /// owner of <c>UnitRecord.Position</c> is <see cref="MoveUnits"/>.
+        /// Instead the roster positions are fed into the registry, the FSM
+        /// advances, and its auto-move requests are armed on the records so
+        /// MoveUnits performs at most one step per tick. A manual Move/Rally
+        /// target is never overwritten. Dead supply entities never reach this
+        /// phase: the unified death-cleanup sweep (audit finding 04) already
         /// unregistered them at tick entry, before any economy accrual.
         /// Zero-GC: scratch buffers were pre-allocated in the constructor.
         /// </summary>
         private void AdvanceEconomy()
         {
             _secondaryEconomy.AdvanceTick(_secondaryUnitSource, _economy);
-            _economy.AdvanceTick();
 
             int harvesterCount = _economy.CopyHarvesterSync(_harvesterSyncScratch);
             for (var index = 0; index < harvesterCount; index++)
@@ -1778,7 +1810,43 @@ namespace GlobalFront.Server
                 HarvesterSyncEntry entry = _harvesterSyncScratch[index];
                 if (_units.TryGetValue(new EntityId(entry.EntityId), out var harvester))
                 {
-                    harvester.Position = entry.Position;
+                    _harvesterSyncScratch[index] = new HarvesterSyncEntry(entry.EntityId, harvester.Position);
+                }
+            }
+
+            _economy.SyncHarvesterPositions(_harvesterSyncScratch.AsSpan(0, harvesterCount));
+            _economy.AdvanceTick();
+
+            int moveTargetCount = _economy.CopyHarvesterMoveTargets(_harvesterMoveTargetScratch);
+            for (var index = 0; index < moveTargetCount; index++)
+            {
+                HarvesterMoveTargetEntry entry = _harvesterMoveTargetScratch[index];
+                if (!_units.TryGetValue(new EntityId(entry.EntityId), out var harvester) ||
+                    !harvester.Combat.IsAlive)
+                {
+                    continue;
+                }
+
+                if (entry.HasAutoMoveTarget)
+                {
+                    if (harvester.HarvesterManualOrder ||
+                        (harvester.HasMoveTarget && !harvester.EconomyAutoMoveActive))
+                    {
+                        // A manual Move/Stop/Attack/Rally order still owns this
+                        // record: the economy must not hijack the route.
+                        continue;
+                    }
+
+                    harvester.HasMoveTarget = true;
+                    harvester.MoveTarget = entry.AutoMoveTarget;
+                    harvester.EconomyAutoMoveActive = true;
+                }
+                else if (harvester.EconomyAutoMoveActive)
+                {
+                    // The FSM left its moving state (arrived/loading/queued):
+                    // drop the residual auto target instead of stepping on.
+                    harvester.HasMoveTarget = false;
+                    harvester.EconomyAutoMoveActive = false;
                 }
             }
         }
@@ -1978,8 +2046,19 @@ namespace GlobalFront.Server
 
                 if (completed.HasRally && _units.TryGetValue(entity, out var unitRecord))
                 {
+                    // Audit finding 11: the RallyPoint march runs under manual
+                    // control so the economy cannot intercept the harvester on
+                    // its first tick; the shared arrival policy resumes
+                    // harvesting only if the rally point ends near a dock/center.
+                    if (_economy.TryBeginManualControl(entity.Value))
+                    {
+                        unitRecord.HarvesterManualOrder = true;
+                        unitRecord.HarvesterManualMove = true;
+                    }
+
                     // The authoritative analogue of executing a rally Move
                     // order, straight on the record — no command round-trip.
+                    unitRecord.EconomyAutoMoveActive = false;
                     unitRecord.HasMoveTarget = true;
                     unitRecord.MoveTarget = completed.RallyPoint;
                     unitRecord.Combat.ClearTarget();
@@ -4278,6 +4357,13 @@ namespace GlobalFront.Server
                 // to the pad) keeps working; only leaving the radius recalls.
                 ReleaseBuilderForManualMove(record, slot.Destination);
 
+                if (_economy.TryBeginManualControl(record.Combat.Entity.Value))
+                {
+                    record.HarvesterManualOrder = true;
+                    record.HarvesterManualMove = true;
+                }
+
+                record.EconomyAutoMoveActive = false;
                 record.HasMoveTarget = true;
                 record.MoveTarget = slot.Destination;
                 record.Combat.ClearTarget();
@@ -4341,6 +4427,13 @@ namespace GlobalFront.Server
                     _construction.UnassignBuilder(record.Combat.Entity.Value);
                 }
 
+                if (_economy.TryBeginManualControl(record.Combat.Entity.Value))
+                {
+                    record.HarvesterManualOrder = true;
+                    record.HarvesterManualMove = false;
+                }
+
+                record.EconomyAutoMoveActive = false;
                 record.HasMoveTarget = false;
                 if (record.Combat.TryAssignTarget(command.Attack.Target))
                 {
@@ -4368,9 +4461,23 @@ namespace GlobalFront.Server
                     _construction.UnassignBuilder(record.Combat.Entity.Value);
                 }
 
+                if (_economy.TryBeginManualControl(record.Combat.Entity.Value))
+                {
+                    record.HarvesterManualOrder = true;
+                    record.HarvesterManualMove = false;
+                }
+
+                record.EconomyAutoMoveActive = false;
                 record.HasMoveTarget = false;
                 record.Combat.ClearTarget();
                 record.HasManualAttackTarget = false;
+
+                // A stopped harvester must stay put even with an enemy inside
+                // the auto-acquire radius: harvesters never auto-acquire.
+                if (record.UnitKind == UnitKinds.Harvester)
+                {
+                    record.AutoAcquireEnemies = false;
+                }
             }
         }
 
@@ -4470,6 +4577,23 @@ namespace GlobalFront.Server
                 if (unit.Position == unit.MoveTarget)
                 {
                     unit.HasMoveTarget = false;
+                    unit.EconomyAutoMoveActive = false;
+
+                    // Audit finding 11 + follow-up: only a completed explicit
+                    // Move or post-Rally march resumes autonomous harvesting
+                    // inside the economy interaction radius. An Attack pursuit
+                    // finishing on its last known point stays under manual
+                    // control until a new Move/Stop/Attack arrives.
+                    if (unit.HarvesterManualOrder && unit.HarvesterManualMove)
+                    {
+                        bool resumed = !unit.Combat.HasAttackTarget &&
+                            _economy.TryResumeAfterManualMove(unit.Combat.Entity.Value, unit.Position);
+                        unit.HarvesterManualMove = false;
+                        if (resumed)
+                        {
+                            unit.HarvesterManualOrder = false;
+                        }
+                    }
                 }
             }
         }
@@ -4625,8 +4749,12 @@ namespace GlobalFront.Server
                 var unit = _orderedUnits[unitIndex];
                 if (!unit.Combat.IsAlive ||
                     unit.Combat.HasAttackTarget ||
-                    !unit.AutoAcquireEnemies)
+                    !unit.AutoAcquireEnemies ||
+                    unit.UnitKind == UnitKinds.Harvester)
                 {
+                    // Audit finding 11: harvesters never auto-acquire — a
+                    // spontaneous pursuit must not interrupt auto-harvesting or
+                    // move a stopped harvester. Manual Attack still works.
                     continue;
                 }
 
