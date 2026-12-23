@@ -40,18 +40,55 @@ namespace GlobalFront.Client.UI
     [DisallowMultipleComponent]
     public sealed class ProductionMenuPresenter : MonoBehaviour
     {
-        /// <summary>Unit buttons the row can show. The largest faction roster per
-        /// building role is five; the slice shows four.</summary>
+        /// <summary>Unit buttons one page can show; further entries are reached
+        /// through the &lt; / &gt; page controls (audit finding 10).</summary>
         public const int MaxButtons = 4;
+
+        /// <summary>Total producible entries a producer may hold across pages.</summary>
+        public const int MaxEntries = 64;
+
+        public const int MaxPages = 16;
 
         public const float PanelLeftPixels = 16f;
         public const float PanelBottomPixels = 312f;
-        public const float PanelWidthPixels = 288f;
+        public const float PanelWidthPixels = 372f;
         public const float PanelHeightPixels = 44f;
         public const float ButtonWidthPixels = 44f;
         public const float ButtonHeightPixels = 36f;
         public const float ButtonPitchPixels = 48f;
+        public const float PageButtonWidthPixels = 24f;
+        public const float PageIndicatorWidthPixels = 28f;
+        public const float PageControlsLeftPixels = 292f;
         public const int ButtonFontSize = 9;
+
+        /// <summary>Preallocated indicator strings "page/pages" (one shared instance each).</summary>
+        private static readonly string[] PageIndicatorLabels = CreatePageIndicatorLabels();
+
+        private static string[] CreatePageIndicatorLabels()
+        {
+            var stride = MaxPages + 1;
+            var labels = new string[stride * stride];
+            for (var pages = 1; pages <= MaxPages; pages++)
+            {
+                for (var page = 0; page < pages; page++)
+                {
+                    labels[page * stride + pages] = (page + 1) + "/" + pages;
+                }
+            }
+
+            return labels;
+        }
+
+        private static string PageIndicatorLabel(int page, int pages)
+        {
+            var stride = MaxPages + 1;
+            if (page < 0 || pages < 1 || pages > MaxPages)
+            {
+                return PageIndicatorLabels[1];
+            }
+
+            return PageIndicatorLabels[page * stride + pages];
+        }
 
         /// <summary>One step above the build menu canvas (6.1-B).</summary>
         public const int ProductionCanvasSortingOrder = BuildMenuPresenter.BuildMenuCanvasSortingOrder + 1;
@@ -74,6 +111,11 @@ namespace GlobalFront.Client.UI
         private readonly Button[] _unitButtons = new Button[MaxButtons];
         private readonly Text[] _unitLabels = new Text[MaxButtons];
         private readonly bool[] _unitEnabled = new bool[MaxButtons];
+        private readonly int[] _slotEntryIndex = new int[MaxButtons];
+        private readonly Text[] _entryLabelViews = new Text[MaxEntries];
+        private readonly Text[] _pageIndicatorViews = new Text[MaxPages];
+        private Button _previousPageButton;
+        private Button _nextPageButton;
         private Button _cancelQueueButton;
         private Text _headLabel;
         private Text _countLabel;
@@ -92,10 +134,19 @@ namespace GlobalFront.Client.UI
         private int _blockerHandle = -1;
 
         private readonly ushort[] _idBuffer = new ushort[512];
-        private readonly BlueprintDefinition[] _entries = new BlueprintDefinition[MaxButtons];
+        private readonly BlueprintDefinition[] _entries = new BlueprintDefinition[MaxEntries];
+        private readonly string[] _entryLabels = new string[MaxEntries];
         private int _entryCount;
+        private int _currentPage;
+        private int _pageCount = 1;
+        private int _shownPage = -1;
+        private int _shownPageCount = -1;
+        private int _lastCredits;
+        private bool _lastQueueFull;
 
         private EntityId _activeSelected;
+        private EntityId _lastSyncedSelected;
+        private bool _hasLastSyncedSelected;
         private BlueprintId _shownBlueprint;
         private bool _hasShownBlueprint;
         private int _shownSlotCount = -1;
@@ -128,20 +179,98 @@ namespace GlobalFront.Client.UI
             Construction = 2,
         }
 
-        /// <summary>How many unit buttons the current factory filled.</summary>
-        public int EntryCount => _entryCount;
+        /// <summary>How many unit buttons the current page filled (0..MaxButtons).</summary>
+        public int EntryCount => VisibleSlotCount;
 
-        /// <summary>One slot's unit button, for tests that click it.</summary>
+        /// <summary>All producible entries of the current producer across pages.</summary>
+        public int TotalEntryCount => _entryCount;
+
+        /// <summary>Zero-based current page index.</summary>
+        public int CurrentPage => _currentPage;
+
+        /// <summary>Total pages for the current producer (at least one).</summary>
+        public int PageCount => _pageCount;
+
+        /// <summary>Number of active slots on the current page.</summary>
+        public int VisibleSlotCount
+        {
+            get
+            {
+                var remaining = _entryCount - _currentPage * MaxButtons;
+                return remaining < 0 ? 0 : (remaining > MaxButtons ? MaxButtons : remaining);
+            }
+        }
+
+        /// <summary>One visible slot's unit button, for tests that click it.</summary>
         public Button GetUnitButton(int index) =>
             (uint)index < (uint)_unitButtons.Length ? _unitButtons[index] : null;
 
-        /// <summary>One slot's label, for tests that read name and cost.</summary>
-        public Text GetUnitLabel(int index) =>
-            (uint)index < (uint)_unitLabels.Length ? _unitLabels[index] : null;
+        /// <summary>One visible slot's label, for tests that read name and cost.</summary>
+        public Text GetUnitLabel(int index)
+        {
+            if ((uint)index >= (uint)MaxButtons)
+            {
+                return null;
+            }
 
-        /// <summary>The blueprint behind one unit slot, for tests.</summary>
+            if ((uint)index < (uint)_slotEntryIndex.Length)
+            {
+                var entryIndex = _slotEntryIndex[index];
+                if ((uint)entryIndex < (uint)MaxEntries && _entryLabelViews[entryIndex] != null)
+                {
+                    return _entryLabelViews[entryIndex];
+                }
+            }
+
+            return _unitLabels[index];
+        }
+
+        /// <summary>The blueprint behind one absolute entry index (all pages).</summary>
         public BlueprintDefinition GetEntry(int index) =>
             (uint)index < (uint)_entryCount ? _entries[index] : default;
+
+        /// <summary>The blueprint shown in one visible slot of the current page.</summary>
+        public BlueprintDefinition GetVisibleEntry(int slot)
+        {
+            if ((uint)slot >= (uint)MaxButtons || slot >= VisibleSlotCount)
+            {
+                return default;
+            }
+
+            return _entries[_currentPage * MaxButtons + slot];
+        }
+
+        /// <summary>The cached label string behind one absolute entry index.</summary>
+        public string GetEntryLabel(int index) =>
+            (uint)index < (uint)_entryCount ? _entryLabels[index] : null;
+
+        /// <summary>Previous-page control, for tests that click it.</summary>
+        public Button PreviousPageButton => _previousPageButton;
+
+        /// <summary>Next-page control, for tests that click it.</summary>
+        public Button NextPageButton => _nextPageButton;
+
+        /// <summary>Page indicator ("page/pages"), for tests.</summary>
+        public Text PageIndicator
+        {
+            get
+            {
+                if (_pageIndicatorViews[_currentPage] != null)
+                {
+                    return _pageIndicatorViews[_currentPage];
+                }
+
+                for (var page = 0; page < _pageIndicatorViews.Length; page++)
+                {
+                    if (_pageIndicatorViews[page] != null)
+                    {
+                        return _pageIndicatorViews[page];
+                    }
+                }
+
+                return null;
+            }
+        }
 
         /// <summary>The queue block's cancel button, for tests.</summary>
         public Button CancelQueueButton => _cancelQueueButton;
@@ -232,6 +361,15 @@ namespace GlobalFront.Client.UI
             _sink = sink;
             _hasShownBlueprint = false;
             _entryCount = 0;
+            _currentPage = 0;
+            _pageCount = 1;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            _hasLastSyncedSelected = false;
+            for (var slot = 0; slot < MaxButtons; slot++)
+            {
+                _slotEntryIndex[slot] = -1;
+            }
         }
 
         /// <summary>
@@ -259,13 +397,58 @@ namespace GlobalFront.Client.UI
         /// </summary>
         public bool TryOrderUnitBySlot(int slot)
         {
-            if (_mode != MenuMode.Production || _sequences == null || _sink == null ||
-                (uint)slot >= (uint)_entryCount)
+            if (!TryResolveAvailableSlot(slot, out var entryIndex))
             {
                 return false;
             }
 
-            return _sequences.TryIssueProduce(_activeSelected, _entries[slot].Id, RequestedTick, _sink);
+            return _sequences.TryIssueProduce(
+                _activeSelected, _entries[entryIndex].Id, RequestedTick, _sink);
+        }
+
+        /// <summary>
+        /// Review follow-up 3B-2 P2: one availability gate shared by the button
+        /// state, mouse clicks and hot keys. Unknown/hidden/empty slots,
+        /// insufficient credits and a full queue fail closed before any
+        /// sequence is minted or any command reaches the sink.
+        /// </summary>
+        private bool TryResolveAvailableSlot(int slot, out int entryIndex)
+        {
+            entryIndex = -1;
+            if (_mode != MenuMode.Production || _sequences == null || _sink == null ||
+                (uint)slot >= (uint)MaxButtons || slot >= VisibleSlotCount)
+            {
+                return false;
+            }
+
+            // Hotkeys address the visible page slots, not absolute slots 0..3.
+            entryIndex = _currentPage * MaxButtons + slot;
+            return _lastCredits >= _entries[entryIndex].Cost && !_lastQueueFull;
+        }
+
+        /// <summary>Switches to another page of the current producer, if valid.</summary>
+        public bool TryChangePage(int page)
+        {
+            if (page < 0 || page >= _pageCount || page == _currentPage)
+            {
+                return false;
+            }
+
+            _currentPage = page;
+            ApplyPage();
+            return true;
+        }
+
+        /// <summary>Moves to the previous page when one exists.</summary>
+        public bool PreviousPage()
+        {
+            return TryChangePage(_currentPage - 1);
+        }
+
+        /// <summary>Moves to the next page when one exists.</summary>
+        public bool NextPage()
+        {
+            return TryChangePage(_currentPage + 1);
         }
 
         /// <summary>
@@ -292,6 +475,17 @@ namespace GlobalFront.Client.UI
                 return;
             }
 
+            // Audit finding 10: selecting another producer instance resets the
+            // page even when both share the same BlueprintId. The same
+            // producer's balance/queue updates arrive with the same EntityId
+            // and keep the current page.
+            if (!_hasLastSyncedSelected || selected != _lastSyncedSelected)
+            {
+                _hasLastSyncedSelected = true;
+                _lastSyncedSelected = selected;
+                _currentPage = 0;
+            }
+
             if (!show || !_catalog.TryGet(blueprint, out var definition) || !definition.IsResolved)
             {
                 SetMode(MenuMode.Hidden);
@@ -300,7 +494,7 @@ namespace GlobalFront.Client.UI
 
             var isBuilding = definition.FootprintWidthCells > 0 && definition.FootprintHeightCells > 0;
             var isProductionBuilding =
-                FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(blueprint.Value);
+                FactionRosterCompletenessValidator.IsProductionBuildingBlueprint(blueprint.Value);
 
             if (!isBuilding ||
                 status == OwnedBuildingStatus.Unknown ||
@@ -335,31 +529,13 @@ namespace GlobalFront.Client.UI
             if (!_hasShownBlueprint || _shownBlueprint != blueprint)
             {
                 RefreshEntries(blueprint, definition);
-            }
-
-            var slotCount = Math.Min(_entryCount, MaxButtons);
-            if (slotCount != _shownSlotCount)
-            {
-                _shownSlotCount = slotCount;
-                for (var slot = 0; slot < MaxButtons; slot++)
-                {
-                    _unitButtons[slot].gameObject.SetActive(slot < slotCount);
-                }
+                _currentPage = 0;
             }
 
             var queueCount = hasDigest ? digest.QueueCount : 0;
-            for (var slot = 0; slot < slotCount; slot++)
-            {
-                var affordable = credits >= _entries[slot].Cost && queueCount < MaxQueueSlots;
-                if (_unitEnabled[slot] == affordable)
-                {
-                    continue;
-                }
-
-                _unitEnabled[slot] = affordable;
-                _unitButtons[slot].interactable = affordable;
-            }
-
+            _lastCredits = credits;
+            _lastQueueFull = queueCount >= MaxQueueSlots;
+            ApplyPage();
             SyncQueueBlock(hasDigest ? digest : default, queueCount > 0);
         }
 
@@ -376,8 +552,22 @@ namespace GlobalFront.Client.UI
             {
                 _unitButtons[slot] = null;
                 _unitLabels[slot] = null;
+                _slotEntryIndex[slot] = -1;
             }
 
+            for (var index = 0; index < MaxEntries; index++)
+            {
+                _entryLabelViews[index] = null;
+                _entryLabels[index] = null;
+            }
+
+            for (var page = 0; page < MaxPages; page++)
+            {
+                _pageIndicatorViews[page] = null;
+            }
+
+            _previousPageButton = null;
+            _nextPageButton = null;
             _cancelQueueButton = null;
             _cancelConstructionButton = null;
             _constructionProgressLabel = null;
@@ -388,6 +578,11 @@ namespace GlobalFront.Client.UI
             _progressFill = null;
             _canvas = null;
             _entryCount = 0;
+            _currentPage = 0;
+            _pageCount = 1;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            _hasLastSyncedSelected = false;
             _mode = MenuMode.Hidden;
             _hasShownBlueprint = false;
             _shownSlotCount = -1;
@@ -570,7 +765,7 @@ namespace GlobalFront.Client.UI
             _entryCount = 0;
 
             var copyCount = _catalog.CopyBlueprintIds(_idBuffer);
-            for (var index = 0; index < copyCount && _entryCount < MaxButtons; index++)
+            for (var index = 0; index < copyCount && _entryCount < MaxEntries; index++)
             {
                 if (!_catalog.TryGet(_idBuffer[index], out var definition))
                 {
@@ -583,32 +778,216 @@ namespace GlobalFront.Client.UI
                     continue;
                 }
 
-                _entries[_entryCount++] = definition;
-            }
-
-            for (var slot = 0; slot < _entryCount; slot++)
-            {
-                var definition = _entries[slot];
-                _unitLabels[slot].text =
+                _entries[_entryCount] = definition;
+                // Cached once per producer change; page switches only assign
+                // these prebuilt strings (zero-GC after warm-up).
+                _entryLabels[_entryCount] =
                     ProductionText.DisplayNameFor(definition) +
                     "\n$" + definition.Cost.ToString();
-                // The buttons start disabled — Sync re-enables what the credits and
-                // the queue allow. Writing the state here keeps the dirty-check in
-                // Sync honest: its cache must match what the button actually holds.
+                _entryCount++;
+            }
+
+            _pageCount = _entryCount <= 0
+                ? 1
+                : (_entryCount + MaxButtons - 1) / MaxButtons;
+            if (_pageCount > MaxPages)
+            {
+                _pageCount = MaxPages;
+            }
+
+            // Prebuild the per-entry labels and per-page indicator views here
+            // (off the per-frame/page-switch budget). Page switches only toggle
+            // GameObject active states — no Text.text or Selectable.interactable
+            // writes — so they allocate zero GC blocks after warm-up.
+            for (var index = 0; index < _entryCount; index++)
+            {
+                EnsureEntryLabelView(index);
+                _entryLabelViews[index].gameObject.SetActive(false);
+            }
+
+            for (var page = 0; page < _pageCount; page++)
+            {
+                EnsurePageIndicatorView(page, _pageCount);
+                _pageIndicatorViews[page].gameObject.SetActive(false);
+            }
+
+            for (var page = _pageCount; page < MaxPages; page++)
+            {
+                if (_pageIndicatorViews[page] != null)
+                {
+                    _pageIndicatorViews[page].gameObject.SetActive(false);
+                }
+            }
+
+            var multiplePages = _pageCount > 1;
+            if (_previousPageButton != null)
+            {
+                _previousPageButton.gameObject.SetActive(multiplePages);
+                _previousPageButton.interactable = multiplePages;
+            }
+
+            if (_nextPageButton != null)
+            {
+                _nextPageButton.gameObject.SetActive(multiplePages);
+                _nextPageButton.interactable = multiplePages;
+            }
+
+            _currentPage = 0;
+            _shownSlotCount = -1;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            for (var slot = 0; slot < MaxButtons; slot++)
+            {
+                var oldEntry = _slotEntryIndex[slot];
+                if ((uint)oldEntry < (uint)MaxEntries &&
+                    _entryLabelViews[oldEntry] != null)
+                {
+                    _entryLabelViews[oldEntry].gameObject.SetActive(false);
+                }
+
+                _slotEntryIndex[slot] = -1;
                 _unitEnabled[slot] = false;
                 _unitButtons[slot].interactable = false;
             }
         }
 
-        private void OnUnitButtonClicked(int slot)
+        /// <summary>
+        /// Writes the visible page's labels, active slots and enabled state
+        /// from cached strings/credits — no allocation after warm-up.
+        /// </summary>
+        private void ApplyPage()
         {
-            if (_mode != MenuMode.Production || _sequences == null || _sink == null ||
-                (uint)slot >= (uint)_entryCount)
+            var visible = VisibleSlotCount;
+            var baseIndex = _currentPage * MaxButtons;
+            for (var slot = 0; slot < MaxButtons; slot++)
             {
+                var entryIndex = slot < visible ? baseIndex + slot : -1;
+                if (_slotEntryIndex[slot] != entryIndex)
+                {
+                    var oldEntry = _slotEntryIndex[slot];
+                    if ((uint)oldEntry < (uint)MaxEntries &&
+                        _entryLabelViews[oldEntry] != null)
+                    {
+                        _entryLabelViews[oldEntry].gameObject.SetActive(false);
+                    }
+
+                    _slotEntryIndex[slot] = entryIndex;
+                    if (entryIndex >= 0)
+                    {
+                        _unitButtons[slot].gameObject.SetActive(true);
+                        if (_entryLabelViews[entryIndex] != null)
+                        {
+                            _entryLabelViews[entryIndex].gameObject.SetActive(true);
+                        }
+                    }
+                    else
+                    {
+                        _unitButtons[slot].gameObject.SetActive(false);
+                    }
+                }
+
+                if (entryIndex < 0)
+                {
+                    if (_unitButtons[slot].gameObject.activeSelf)
+                    {
+                        _unitButtons[slot].gameObject.SetActive(false);
+                    }
+
+                    continue;
+                }
+
+                var enabled = _lastCredits >= _entries[entryIndex].Cost && !_lastQueueFull;
+                if (_unitEnabled[slot] != enabled)
+                {
+                    _unitEnabled[slot] = enabled;
+                    _unitButtons[slot].interactable = enabled;
+                }
+            }
+
+            if (_shownPage != _currentPage || _shownPageCount != _pageCount)
+            {
+                if (_shownPage >= 0 && _shownPage < MaxPages &&
+                    _pageIndicatorViews[_shownPage] != null)
+                {
+                    _pageIndicatorViews[_shownPage].gameObject.SetActive(false);
+                }
+
+                _shownPage = _currentPage;
+                _shownPageCount = _pageCount;
+                if (_currentPage >= 0 && _currentPage < MaxPages &&
+                    _pageIndicatorViews[_currentPage] != null)
+                {
+                    _pageIndicatorViews[_currentPage].gameObject.SetActive(true);
+                }
+            }
+
+            _shownSlotCount = visible;
+        }
+
+        private void EnsureEntryLabelView(int entryIndex)
+        {
+            if (_entryLabelViews[entryIndex] == null)
+            {
+                var slot = entryIndex % MaxButtons;
+                var view = CreateChildText(
+                    _productionGroup.transform,
+                    "EntryLabel" + entryIndex,
+                    new Rect(
+                        4f + slot * ButtonPitchPixels, 4f,
+                        ButtonWidthPixels, ButtonHeightPixels),
+                    ButtonFontSize);
+                view.text = _entryLabels[entryIndex];
+                HudButtonLabelFit.Apply(view, _entryLabels[entryIndex], ButtonFontSize);
+                view.gameObject.SetActive(false);
+                _entryLabelViews[entryIndex] = view;
                 return;
             }
 
-            _sequences.TryIssueProduce(_activeSelected, _entries[slot].Id, RequestedTick, _sink);
+            var existing = _entryLabelViews[entryIndex];
+            if (!string.Equals(existing.text, _entryLabels[entryIndex]))
+            {
+                existing.text = _entryLabels[entryIndex];
+                HudButtonLabelFit.Apply(existing, _entryLabels[entryIndex], ButtonFontSize);
+            }
+        }
+
+        private void EnsurePageIndicatorView(int page, int pages)
+        {
+            if (_pageIndicatorViews[page] == null)
+            {
+                var view = CreateChildText(
+                    _productionGroup.transform,
+                    "PageIndicator" + page,
+                    new Rect(316f, 8f, 28f, 28f),
+                    9);
+                view.alignment = TextAnchor.MiddleCenter;
+                view.text = PageIndicatorLabel(page, pages);
+                view.gameObject.SetActive(false);
+                _pageIndicatorViews[page] = view;
+                return;
+            }
+
+            var existing = _pageIndicatorViews[page];
+            var label = PageIndicatorLabel(page, pages);
+            if (!string.Equals(existing.text, label))
+            {
+                existing.text = label;
+            }
+        }
+
+        private void OnUnitButtonClicked(int slot)
+        {
+            TryOrderUnitBySlot(slot);
+        }
+
+        private void OnPreviousPageClicked()
+        {
+            PreviousPage();
+        }
+
+        private void OnNextPageClicked()
+        {
+            NextPage();
         }
 
         private void OnCancelQueueClicked()
@@ -705,6 +1084,9 @@ namespace GlobalFront.Client.UI
                 _unitButtons[slot] = button;
                 _unitLabels[slot] = label;
                 _unitEnabled[slot] = false;
+                // The per-entry label views replace the fixed slot text so a
+                // page switch never rewrites Text.text.
+                label.gameObject.SetActive(false);
             }
 
             var cancelButtonObject = CreateChildButton(
@@ -749,6 +1131,40 @@ namespace GlobalFront.Client.UI
             fillRect.anchorMax = Vector2.one;
             fillRect.offsetMin = Vector2.zero;
             fillRect.offsetMax = Vector2.zero;
+
+            // Audit finding 10: page controls beside the strip. Children of the
+            // registered panel rect, so their clicks never reach the terrain.
+            _previousPageButton = CreateChildButton(
+                groupRect.transform, "PreviousPageButton", ButtonColor, "<", 12);
+            var previousRect = _previousPageButton.transform as RectTransform;
+            previousRect.anchorMin = new Vector2(0f, 0f);
+            previousRect.anchorMax = new Vector2(0f, 0f);
+            previousRect.pivot = new Vector2(0f, 0f);
+            previousRect.anchoredPosition = new Vector2(290f, 4f);
+            previousRect.sizeDelta = new Vector2(PageButtonWidthPixels, ButtonHeightPixels);
+            previousRect.localScale = Vector3.one;
+            _previousPageButton.onClick.AddListener(OnPreviousPageClicked);
+            _previousPageButton.interactable = false;
+            _previousPageButton.gameObject.SetActive(false);
+
+            var indicator = CreateChildText(
+                groupRect.transform, "PageIndicator0", new Rect(316f, 8f, 28f, 28f), 9);
+            indicator.alignment = TextAnchor.MiddleCenter;
+            indicator.text = PageIndicatorLabel(0, 1);
+            _pageIndicatorViews[0] = indicator;
+
+            _nextPageButton = CreateChildButton(
+                groupRect.transform, "NextPageButton", ButtonColor, ">", 12);
+            var nextRect = _nextPageButton.transform as RectTransform;
+            nextRect.anchorMin = new Vector2(0f, 0f);
+            nextRect.anchorMax = new Vector2(0f, 0f);
+            nextRect.pivot = new Vector2(0f, 0f);
+            nextRect.anchoredPosition = new Vector2(346f, 4f);
+            nextRect.sizeDelta = new Vector2(PageButtonWidthPixels, ButtonHeightPixels);
+            nextRect.localScale = Vector3.one;
+            _nextPageButton.onClick.AddListener(OnNextPageClicked);
+            _nextPageButton.interactable = false;
+            _nextPageButton.gameObject.SetActive(false);
         }
 
         private void BuildConstructionGroup()
@@ -886,6 +1302,8 @@ namespace GlobalFront.Client.UI
                 case 106: return "Paladin";
                 case 107: return "Avenger";
                 case 108: return "Tomahawk";
+                case 109: return "Chinook";
+                case 174: return "Dozer";
 
                 // China (200..299)
                 case 200: return "Red Guard";
@@ -899,6 +1317,8 @@ namespace GlobalFront.Client.UI
                 case 207: return "Dragon Tank";
                 case 208: return "Inferno Cannon";
                 case 209: return "Nuke Cannon";
+                case 222: return "Supply Truck";
+                case 224: return "Dozer";
 
                 // GLA (300..399)
                 case 300: return "Rebel";
@@ -912,6 +1332,11 @@ namespace GlobalFront.Client.UI
                 case 308: return "Marauder";
                 case 309: return "Quad Cannon";
                 case 319: return "Toxin Tractor";
+                case 320: return "Bomb Truck";
+                case 321: return "Scud Launcher";
+                case 322: return "Battle Bus";
+                case 323: return "Scrap Truck";
+                case 373: return "Worker";
 
                 // Russia (400..499)
                 case 400: return "Conscript";
@@ -924,8 +1349,11 @@ namespace GlobalFront.Client.UI
                 case 407: return "BMPT";
                 case 408: return "TOS-1A";
                 case 409: return "2S19 Msta";
+                case 424: return "IMR Medvezh";
                 case 425: return "Pantsir-S1";
                 case 426: return "Kurganets";
+                case 427: return "Uran-9";
+                case 434: return "КЗКТ-74281";
 
                 // NATO (500..599)
                 case 500: return "Marine";
@@ -939,6 +1367,8 @@ namespace GlobalFront.Client.UI
                 case 508: return "MLRS-E";
                 case 509: return "NASAMS Truck";
                 case 522: return "Recovery Vehicle";
+                case 524: return "CEV Kodiak";
+                case 534: return "Heavy Hauler";
 
                 default:
                     return CategoryName(definition.Category);

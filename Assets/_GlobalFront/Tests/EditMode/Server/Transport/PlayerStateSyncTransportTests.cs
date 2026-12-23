@@ -32,15 +32,29 @@ namespace GlobalFront.Tests.EditMode.Server.Transport
             Assert.That(header.Type, Is.EqualTo(TransportMessageType.PlayerStateSync));
             Assert.That(header.PayloadLength, Is.EqualTo(1));
 
+            // Audit subpackage 3B-2 (targeted migration): opcode 16 is the
+            // additive public SupplyDockState broadcast (v1). Its header is
+            // accepted; the gate stays closed beyond opcode 16.
+            var dockState = new byte[64];
+            var dockOffset = MessageCodec.WriteHeader(
+                dockState, 0, TransportMessageType.PlayerStateSync, 1UL, 0);
+            dockState[4] = 16;
+
+            Assert.That(
+                MessageCodec.TryDecodeHeader(dockState, 0, dockOffset + 1, out var dockHeader),
+                Is.EqualTo(MessageError.None),
+                "opcode 16 is the public SupplyDockState channel");
+            Assert.That(dockHeader.Type, Is.EqualTo(TransportMessageType.SupplyDockState));
+
             var unknown = new byte[64];
             var unknownOffset = MessageCodec.WriteHeader(
                 unknown, 0, TransportMessageType.PlayerStateSync, 1UL, 0);
-            unknown[4] = 16;
+            unknown[4] = 17;
 
             Assert.That(
                 MessageCodec.TryDecodeHeader(unknown, 0, unknownOffset + 1, out _),
                 Is.EqualTo(MessageError.UnknownMessageType),
-                "the gate stays closed beyond opcode 15");
+                "the gate stays closed beyond opcode 16");
         }
 
         [Test]

@@ -45,6 +45,7 @@ namespace GlobalFront.Client
         private readonly Action<ReconnectResponse> _onReconnectResponse;
         private readonly Action _onReadyToResume;
         private readonly Action<PlayerStateSyncPayload, int, int> _onPlayerStateSync;
+        private readonly Action<SupplyDockStatePayload> _onSupplyDockState;
 
         private double _smoothedRttMs;
         private int _rttSampleCount;
@@ -109,6 +110,10 @@ namespace GlobalFront.Client
             // storage for the HUD to read.
             _onPlayerStateSync = OnPlayerStateSync;
             Endpoint.PlayerStateSyncReceived += _onPlayerStateSync;
+
+            // Audit subpackage 3B-2: public dock depletion broadcast.
+            _onSupplyDockState = OnSupplyDockState;
+            Endpoint.SupplyDockStateReceived += _onSupplyDockState;
         }
 
         public INetworkCarrier Carrier => _carrier;
@@ -262,6 +267,7 @@ namespace GlobalFront.Client
             Endpoint.SecretReceived -= _onSecretReceived;
             Endpoint.ReconnectResponseReceived -= _onReconnectResponse;
             Endpoint.PlayerStateSyncReceived -= _onPlayerStateSync;
+            Endpoint.SupplyDockStateReceived -= _onSupplyDockState;
             ReconnectCoordinator.ReadyToResume -= _onReadyToResume;
 
             // Symmetric release of the command layer: this raises SessionLost
@@ -423,6 +429,11 @@ namespace GlobalFront.Client
             PlayerStateSyncPayload payload, int digestCount, int constructionCount)
         {
             _bridge.HandlePlayerStateSync(Endpoint, payload, digestCount, constructionCount);
+        }
+
+        private void OnSupplyDockState(SupplyDockStatePayload payload)
+        {
+            _bridge.HandleSupplyDockState(Endpoint, payload);
         }
 
         private void OnPongReceived(long originalTimestamp)

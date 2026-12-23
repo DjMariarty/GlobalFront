@@ -154,6 +154,12 @@ namespace GlobalFront.Server.Transport
         public event Action<PlayerStateSyncPayload, int, int> PlayerStateSyncReceived;
 
         /// <summary>
+        /// Audit subpackage 3B-2: public authoritative depletion flags for the
+        /// fixed starting supply docks (opcode 16, stable index bitmask).
+        /// </summary>
+        public event Action<SupplyDockStatePayload> SupplyDockStateReceived;
+
+        /// <summary>
         /// M2 remediation (P1-03): digest entry <paramref name="index"/> of
         /// the last decoded PlayerStateSync (see <see cref="PlayerStateSyncReceived"/>).
         /// </summary>
@@ -664,6 +670,29 @@ namespace GlobalFront.Server.Transport
                     {
                         PlayerStateSyncReceived?.Invoke(
                             syncPayload, digestCount, constructionCount);
+                    }
+                    else
+                    {
+                        _carrier.Metrics.DroppedMalformed++;
+                    }
+
+                    return;
+
+                case TransportMessageType.SupplyDockState:
+                    // Audit subpackage 3B-2: public dock depletion flags.
+                    // Same session-bound token gate as the private channel.
+                    if (!IsBoundIncoming(header))
+                    {
+                        _carrier.Metrics.DroppedMalformed++;
+                        return;
+                    }
+
+                    if (SupplyDockStateCodec.TryDecode(
+                            transportEvent.Data.AsSpan(
+                                header.PayloadOffset, header.PayloadLength),
+                            out var dockState))
+                    {
+                        SupplyDockStateReceived?.Invoke(dockState);
                     }
                     else
                     {

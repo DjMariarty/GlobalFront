@@ -295,6 +295,29 @@ namespace GlobalFront.Core.Catalog
         /// runs on the canonical blueprint ids. Public: the server's wire
         /// build gate drives <c>isProduction</c> with it.
         /// </summary>
+        /// <summary>Canonical HQ blueprint id of one faction (or false).</summary>
+        public static bool IsHqBlueprint(ushort blueprintId)
+        {
+            for (var slot = 0; slot < HqIds.Length; slot++)
+            {
+                if (HqIds[slot] == blueprintId)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Audit subpackage 3B-2: shared "production building" predicate —
+        /// a Barracks, War Factory or HQ. The UI status source, production
+        /// menu and server registration all use this one classification so
+        /// an HQ is never production-enabled on one side only.
+        /// </summary>
+        public static bool IsProductionBuildingBlueprint(ushort blueprintId) =>
+            IsFactoryOrBarracksBlueprint(blueprintId) || IsHqBlueprint(blueprintId);
+
         public static bool IsFactoryOrBarracksBlueprint(ushort blueprintId)
         {
             return IsFactoryBlueprint(blueprintId) || IsBarracksBlueprint(blueprintId);

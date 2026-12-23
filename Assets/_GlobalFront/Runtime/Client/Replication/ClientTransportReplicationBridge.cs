@@ -272,6 +272,15 @@ namespace GlobalFront.Client.Replication
         private int _playerStateSyncRejectedCount;
         private int _playerStateSessionResetCount;
 
+        // Audit subpackage 3B-2: public authoritative depletion state of the
+        // fixed starting supply docks (opcode 16). Never carries owner-private
+        // data; cleared at every session boundary with the private snapshot.
+        private SupplyDockStatePayload _latestSupplyDockState;
+        private bool _hasSupplyDockState;
+        private SessionId _supplyDockSession;
+        private int _supplyDockStateCount;
+        private int _supplyDockStateRejectedCount;
+
         public ClientTransportReplicationBridge(IReplicationUplink uplink, ClientReplicationReceiver receiver)
             : this(uplink, receiver, ClientTransportReplicationBridgeConfig.Default)
         {
@@ -354,6 +363,71 @@ namespace GlobalFront.Client.Replication
 
         /// <summary>Session-boundary resets of the stored private state.</summary>
         public int PlayerStateSessionResetCount => _playerStateSessionResetCount;
+
+        /// <summary>Accepted SupplyDockState broadcasts (audit subpackage 3B-2).</summary>
+        public int SupplyDockStateCount => _supplyDockStateCount;
+
+        /// <summary>SupplyDockState broadcasts refused by the local shape check.</summary>
+        public int SupplyDockStateRejectedCount => _supplyDockStateRejectedCount;
+
+        /// <summary>True once a valid SupplyDockState arrived for this session.</summary>
+        public bool HasSupplyDockState => _hasSupplyDockState;
+
+        /// <summary>
+        /// Authoritative depletion query for stable dock index. Returns false
+        /// while the state is unknown (before the first broadcast, after a
+        /// session reset, or for an index outside the reported count), so the
+        /// presentation never claims a dock is depleted or full without
+        /// authoritative confirmation.
+        /// </summary>
+        public bool TryGetSupplyDockDepleted(int dockIndex, out bool depleted)
+        {
+            depleted = false;
+            if (!_hasSupplyDockState ||
+                dockIndex < 0 ||
+                dockIndex >= _latestSupplyDockState.DockCount)
+            {
+                return false;
+            }
+
+            depleted = _latestSupplyDockState.IsDepleted(dockIndex);
+            return true;
+        }
+
+        /// <summary>
+        /// Audit subpackage 3B-2: stores a validated public supply-dock
+        /// depletion broadcast. Never touches the owner's private digest and
+        /// never crosses sessions: a stale-session or malformed packet is
+        /// refused and counted instead of overwriting displayed state.
+        /// </summary>
+        public void HandleSupplyDockState(
+            ClientTransportEndpoint source,
+            SupplyDockStatePayload payload)
+        {
+            if (source == null || !payload.IsValid)
+            {
+                _supplyDockStateRejectedCount++;
+                return;
+            }
+
+            if (source.State != ClientTransportState.Idle &&
+                source.State != ClientTransportState.Established)
+            {
+                _supplyDockStateRejectedCount++;
+                return;
+            }
+
+            if (_hasSupplyDockState && source.Session != _supplyDockSession)
+            {
+                _supplyDockStateRejectedCount++;
+                return;
+            }
+
+            _latestSupplyDockState = payload;
+            _supplyDockSession = source.Session;
+            _hasSupplyDockState = true;
+            _supplyDockStateCount++;
+        }
 
         /// <summary>True once a valid v2 snapshot has been accepted for the current session.</summary>
         public bool HasPlayerState => _hasPlayerState;
@@ -480,6 +554,10 @@ namespace GlobalFront.Client.Replication
             _latestPlayerStateConstructionCount = 0;
             _playerStateSession = default;
             _playerStateSessionResetCount++;
+
+            _latestSupplyDockState = default;
+            _hasSupplyDockState = false;
+            _supplyDockSession = default;
         }
 
         /// <summary>

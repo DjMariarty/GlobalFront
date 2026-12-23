@@ -416,8 +416,12 @@ namespace GlobalFront.Server.Sessions
             // N-02: the template's starting credits survive the lobby owner
             // remap — the RTS provisioning (HQ + builder + cash) must reach
             // the authoritative server exactly as the runner built it.
+            // Audit subpackage 3B-2: fixed world docks are owner-independent,
+            // so the remapped config carries the same descriptors. They are
+            // registered once by InitializeMatch, never twice.
             entityIds = server.InitializeMatch(
-                new MatchConfig(template.UnitStats, mappedSpecs, template.StartingCredits));
+                new MatchConfig(
+                    template.UnitStats, mappedSpecs, template.StartingCredits, template.SupplyDocks));
 
             matchRecord.Server = server;
             matchRecord.Phase = MatchPhase.Running;

@@ -246,6 +246,36 @@ namespace GlobalFront.Server.Transport
         }
 
         /// <summary>
+        /// Audit subpackage 3B-2: sends one public
+        /// <see cref="TransportMessageType.SupplyDockState"/> broadcast body
+        /// to one bound session on the reliable Control channel. The payload
+        /// contains only stable dock-index depletion flags — no owner-private
+        /// economy or queue data.
+        /// </summary>
+        public bool SendSupplyDockState(SessionId session, byte[] payloadBytes, int length)
+        {
+            if (!_binder.TryGetTokenBySession(session, out var token))
+            {
+                return false;
+            }
+
+            if (!_binder.TryGetByToken(token, out var binding))
+            {
+                return false;
+            }
+
+            var offset = MessageCodec.WriteHeader(
+                _messageBuffer, 0, TransportMessageType.SupplyDockState, token, 0);
+            Array.Copy(payloadBytes, 0, _messageBuffer, offset, length);
+            return _carrier.Send(
+                binding.ConnectionId,
+                TransportChannel.Control,
+                _messageBuffer,
+                0,
+                offset + length);
+        }
+
+        /// <summary>
         /// M2 remediation (P1-03): the player a session is bound to — the
         /// owner whose private state the PlayerStateSync emitter reads.
         /// Returns false for sessions without a match binding (pre-join
@@ -451,6 +481,12 @@ namespace GlobalFront.Server.Transport
                     // client private channel — a client naming it is a protocol
                     // violation (a forged attempt to learn another player's
                     // economy). Dropped and counted, no state is touched.
+                    _carrier.Metrics.DroppedMalformed++;
+                    return;
+
+                case TransportMessageType.SupplyDockState:
+                    // Audit subpackage 3B-2: server→client broadcast only — a
+                    // client naming it is a protocol violation.
                     _carrier.Metrics.DroppedMalformed++;
                     return;
 

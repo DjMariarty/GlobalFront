@@ -199,7 +199,8 @@ namespace GlobalFront.Client
                     createVisuals: true,
                     rosterMode: _playableRts
                         ? MatchRosterMode.RtsStartingBase
-                        : MatchRosterMode.PrototypeArmies);
+                        : MatchRosterMode.PrototypeArmies,
+                    topologyMode: MatchTopologyMode.Skirmish1v1);
 
                 if (_playableRts)
                 {

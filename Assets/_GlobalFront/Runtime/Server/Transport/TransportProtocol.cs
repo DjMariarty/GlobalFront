@@ -69,7 +69,15 @@ namespace GlobalFront.Server.Transport
         /// Fixed-layout body; see
         /// <see cref="GlobalFront.Core.Economy.PlayerStateSyncCodec"/>.
         /// </summary>
-        PlayerStateSync = GlobalFront.Core.Economy.PlayerStateSyncCodec.Opcode
+        PlayerStateSync = GlobalFront.Core.Economy.PlayerStateSyncCodec.Opcode,
+
+        /// <summary>
+        /// Server→client public broadcast of the fixed starting supply docks'
+        /// authoritative depletion flags (audit subpackage 3B-2). Carries no
+        /// owner-private data; see
+        /// <see cref="GlobalFront.Core.Economy.SupplyDockStateCodec"/>.
+        /// </summary>
+        SupplyDockState = GlobalFront.Core.Economy.SupplyDockStateCodec.Opcode
     }
 
     /// <summary>Why the server denied a connect request.</summary>

@@ -3,6 +3,7 @@ using GlobalFront.Client.Presentation;
 using GlobalFront.Client.Replication;
 using GlobalFront.Client.UI;
 using GlobalFront.Core.Catalog;
+using GlobalFront.Core.Economy;
 using GlobalFront.Core.Model;
 using GlobalFront.Core.Movement;
 using GlobalFront.Core.Simulation;
@@ -43,6 +44,7 @@ namespace GlobalFront.Client.Placement
         private readonly TacticalHudPointerBlocker _blocker;
         private readonly UnitSelectionController _sequences;
         private readonly ClientUnitState[] _scanBuffer;
+        private SupplyDockSpec[] _supplyDocks = Array.Empty<SupplyDockSpec>();
 
         private IUnitCommandSink _sink;
         private IUnitPointerProjector _projector;
@@ -120,6 +122,26 @@ namespace GlobalFront.Client.Placement
 
         /// <summary>Attaches the ghost this controller keeps informed.</summary>
         public void AttachView(BuildingPlacementGhostView view) => _view = view;
+
+        /// <summary>
+        /// Audit subpackage 3B-2: fixed neutral supply docks occupy their
+        /// shared footprint in the client placement check exactly like the
+        /// server registry. Pass null/empty outside the 1v1 RTS layout.
+        /// </summary>
+        public void ConfigureSupplyDocks(SupplyDockSpec[] docks)
+        {
+            if (docks == null || docks.Length == 0)
+            {
+                _supplyDocks = Array.Empty<SupplyDockSpec>();
+                return;
+            }
+
+            _supplyDocks = new SupplyDockSpec[docks.Length];
+            Array.Copy(docks, _supplyDocks, docks.Length);
+        }
+
+        /// <summary>Number of fixed supply docks currently blocking placement.</summary>
+        public int SupplyDockCount => _supplyDocks.Length;
 
         /// <summary>
         /// Enters placement mode for one builder and blueprint. Fails closed — an
@@ -327,6 +349,25 @@ namespace GlobalFront.Client.Placement
             {
                 rejection = PlacementRejection.OutOfBounds;
                 return false;
+            }
+
+            // Audit subpackage 3B-2: fixed starting docks block their shared
+            // footprint with the same strict-overlap AABB rule the server
+            // registers (edges may touch; one-cell overlap refuses).
+            for (var index = 0; index < _supplyDocks.Length; index++)
+            {
+                var dock = _supplyDocks[index];
+                var dockFootprint = new BuildingFootprint(
+                    dock.FootprintWidthCells * stepMm,
+                    dock.FootprintHeightCells * stepMm);
+                BuildingPlacementRegistry.CalculateAABB(
+                    dock.Position, dockFootprint,
+                    out var dockMinX, out var dockMaxX, out var dockMinZ, out var dockMaxZ);
+                if (minX < dockMaxX && maxX > dockMinX && minZ < dockMaxZ && maxZ > dockMinZ)
+                {
+                    rejection = PlacementRejection.OverlapsExistingBuilding;
+                    return false;
+                }
             }
 
             var liveCount = _world.CopyLiveStates(_scanBuffer);

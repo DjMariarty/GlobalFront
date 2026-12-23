@@ -448,6 +448,14 @@ namespace GlobalFront.Server
         /// </summary>
         private readonly SecondaryEconomyRegistry _secondaryEconomy = new SecondaryEconomyRegistry();
 
+        /// <summary>
+        /// Audit subpackage 3B-2: fixed neutral world docks provisioned from
+        /// the match config (1v1 skirmish RTS only). Not roster units — the
+        /// ids live outside the 63-bit unit id space.
+        /// </summary>
+        private SupplyDockSpec[] _supplyDockSpecs = Array.Empty<SupplyDockSpec>();
+        private int _supplyDockCount;
+
         /// <summary>Scratch for the per-tick harvester position sync; pre-allocated once (zero-GC tick).</summary>
         private readonly HarvesterSyncEntry[] _harvesterSyncScratch =
             new HarvesterSyncEntry[SimulationConstants.MaxHarvesters];
@@ -939,6 +947,13 @@ namespace GlobalFront.Server
                     "Cannot initialize match: the encodable entity id space is exhausted.");
             }
 
+            // Audit subpackage 3B-2: fixed world docks (1v1 skirmish RTS) are
+            // registered once here — economy reserve plus the same blocked
+            // footprint the client ghost checks. They are not roster units:
+            // no EntityId is consumed and the idle/death sweep never touches
+            // them (CleanupDeadUnit only walks roster entities).
+            RegisterConfiguredSupplyDocks(config.SupplyDocks);
+
             var entityIds = new EntityId[config.UnitCount];
             for (var index = 0; index < config.UnitCount; index++)
             {
@@ -1004,6 +1019,17 @@ namespace GlobalFront.Server
                     if (_units.TryGetValue(entity, out var spawnedRecord))
                     {
                         ApplyDefenseReadinessPolicy(spawnedRecord, definition);
+                    }
+
+                    // Audit subpackage 3B-2: a starting ready HQ is a
+                    // production building from tick 0 — same registration path
+                    // the completion tick uses, so the HQ builder menu/queue
+                    // and the server gate agree. Other starting buildings keep
+                    // their legacy explicit registration contract.
+                    if (FactionRosterCompletenessValidator.IsHqBlueprint(definition.Id.Value))
+                    {
+                        _production.TryRegisterBuilding(
+                            entity.Value, spec.Owner, spec.Position, null);
                     }
                 }
             }
@@ -2207,6 +2233,105 @@ namespace GlobalFront.Server
             return _economy.TryRegisterDock(entityId, position, initialDollars, out rejection);
         }
 
+        /// <summary>Fixed starting docks provisioned by the current match config.</summary>
+        public int SupplyDockCount => _supplyDockCount;
+
+        /// <summary>Descriptor of fixed dock <paramref name="index"/> (0..2).</summary>
+        public bool TryGetSupplyDockSpec(int index, out SupplyDockSpec spec)
+        {
+            for (var slot = 0; slot < _supplyDockCount; slot++)
+            {
+                if (_supplyDockSpecs[slot].Index == index)
+                {
+                    spec = _supplyDockSpecs[slot];
+                    return true;
+                }
+            }
+
+            spec = default;
+            return false;
+        }
+
+        /// <summary>
+        /// Authoritative depletion query for fixed dock <paramref name="index"/>.
+        /// Returns false when the match has no such configured dock or the
+        /// economy ledger cannot resolve it (unknown — never guess depleted).
+        /// </summary>
+        public bool TryGetSupplyDockDepleted(int index, out bool depleted)
+        {
+            depleted = false;
+            if (!TryGetSupplyDockSpec(index, out var spec))
+            {
+                return false;
+            }
+
+            if (!_economy.TryGetDockState(spec.EntityId, out var snapshot))
+            {
+                return false;
+            }
+
+            depleted = snapshot.RemainingDollars <= 0;
+            return true;
+        }
+
+        /// <summary>
+        /// Authoritative depletion flags for the fixed docks, ready for the
+        /// broadcast codec. Stable index i sets bit i; dock count is the
+        /// configured count (2 for the 1v1 layout).
+        /// </summary>
+        public SupplyDockStatePayload BuildSupplyDockStatePayload()
+        {
+            byte flags = 0;
+            for (var slot = 0; slot < _supplyDockCount; slot++)
+            {
+                var index = _supplyDockSpecs[slot].Index;
+                if (TryGetSupplyDockDepleted(index, out var depleted) && depleted)
+                {
+                    flags |= (byte)(1 << index);
+                }
+            }
+
+            return new SupplyDockStatePayload(
+                SupplyDockStateCodec.Version, (byte)_supplyDockCount, flags);
+        }
+
+        private void RegisterConfiguredSupplyDocks(SupplyDockSpec[] docks)
+        {
+            _supplyDockSpecs = Array.Empty<SupplyDockSpec>();
+            _supplyDockCount = 0;
+            if (docks == null || docks.Length == 0)
+            {
+                return;
+            }
+
+            var copy = new SupplyDockSpec[docks.Length];
+            for (var index = 0; index < docks.Length; index++)
+            {
+                var spec = docks[index];
+                var footprint = new BuildingFootprint(
+                    spec.FootprintWidthCells * BuildingFootprint.SnapStepMm,
+                    spec.FootprintHeightCells * BuildingFootprint.SnapStepMm);
+                if (!_buildingPlacement.TryRegister(
+                        spec.EntityId, spec.Position, footprint, out _))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot initialize match: supply dock {spec.Index} overlaps an existing structure.");
+                }
+
+                if (!_economy.TryRegisterDock(
+                        spec.EntityId, spec.Position, spec.InitialDollars, out var rejection))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot initialize match: supply dock {spec.Index} was refused: {rejection}.");
+                }
+
+                copy[index] = spec;
+                _supplyDockCount = index + 1;
+            }
+
+            _supplyDockSpecs = copy;
+        }
+
         /// <summary>
         /// Books a neutral Oil Derrick in the secondary economy (Step 5.4.2
         /// test and scenario path). The derrick is a world object — no roster
@@ -2727,7 +2852,7 @@ namespace GlobalFront.Server
                 exactBuildTimeTicks: definition.BuildTimeTicks,
                 definition.Cost,
                 definition.PowerProduction - definition.PowerConsumption,
-                FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(
+                FactionRosterCompletenessValidator.IsProductionBuildingBlueprint(
                     blueprint.Value),
                 null,
                 definition.LegacyKind,

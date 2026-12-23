@@ -1,5 +1,6 @@
 using System;
 using GlobalFront.Client.Presentation;
+using GlobalFront.Core.Model;
 using GlobalFront.DedicatedServer;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -27,12 +28,16 @@ namespace GlobalFront.Client
         {
             Application.runInBackground = true;
 
+            var commandLineArgs = Environment.GetCommandLineArgs();
             if (TryParseConnectEndpoint(
-                    Environment.GetCommandLineArgs(),
+                    commandLineArgs,
                     out var host,
                     out var port))
             {
-                ActivateDedicatedClient(host, port);
+                ActivateDedicatedClient(
+                    host,
+                    port,
+                    topologyMode: DedicatedServerBootstrap.ParseTopology(commandLineArgs));
                 return;
             }
 
@@ -156,7 +161,8 @@ namespace GlobalFront.Client
             string host,
             int port,
             bool createVisuals = true,
-            MatchRosterMode rosterMode = MatchRosterMode.PrototypeArmies)
+            MatchRosterMode rosterMode = MatchRosterMode.PrototypeArmies,
+            MatchTopologyMode topologyMode = MatchTopologyMode.Skirmish1v1)
         {
             DestroyExistingSlice();
             DisposeDedicatedSession();
@@ -171,6 +177,10 @@ namespace GlobalFront.Client
             // is exactly how the playable RTS client ended up with no views at all
             // for the archetypes its starting roster does not contain.
             runner.RosterMode = rosterMode;
+            // Review follow-up 3B-2 P1: dock presentation exists only for the
+            // 1v1 RTS configuration. The client's topology must match the
+            // server's (also parsed from -topology on the CLI connect path).
+            runner.TopologyMode = topologyMode;
 
             var session = new RemoteSliceSession();
             _dedicatedSession = session;

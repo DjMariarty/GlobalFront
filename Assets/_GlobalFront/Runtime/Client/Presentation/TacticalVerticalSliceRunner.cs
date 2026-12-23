@@ -464,6 +464,7 @@ namespace GlobalFront.Client.Presentation
         private ClientTransportReplicationBridge _bridge;
         private PlayerStateSource _playerState;
         private OwnedBuildingStateSource _buildingStates;
+        private SupplyDockStateSource _dockState;
         private ClientReplicationWorld _world;
         private IBlueprintCatalog _blueprints;
         private UnitCatalog _catalog;
@@ -510,6 +511,10 @@ namespace GlobalFront.Client.Presentation
         private GameObject _prototypeRoot;
         private Mesh _groundMesh;
         private Material _groundMaterial;
+        private Mesh _dockPlatformMesh;
+        private Mesh _dockContainerMesh;
+        private Material[] _dockMaterials;
+        private sbyte[] _dockVisualStates;
         private Mesh[] _unitMeshes;
         private Material[] _unitMaterials;
         private int _nextMeshSlot;
@@ -526,6 +531,7 @@ namespace GlobalFront.Client.Presentation
 
         // Match identity and roster, resolved once at initialization.
         private MatchRosterMode _rosterMode = MatchRosterMode.PrototypeArmies;
+        private MatchTopologyMode _topologyMode = MatchTopologyMode.Skirmish1v1;
         private MatchId _match;
         private SessionId _localSession;
         private SessionId _enemySession;
@@ -588,6 +594,46 @@ namespace GlobalFront.Client.Presentation
                 _rosterMode = value;
             }
         }
+
+        /// <summary>
+        /// Match topology the client presents (review follow-up 3B-2 P1): a
+        /// dedicated client must be told whether it joined the 1v1 skirmish or
+        /// the 2v2 team match, because starting docks exist exclusively in
+        /// <see cref="MatchRosterMode.RtsStartingBase"/> +
+        /// <see cref="MatchTopologyMode.Skirmish1v1"/>. Enforced
+        /// set-before-initialize like <see cref="RosterMode"/>: dock visuals
+        /// and placement footprints are created during presentation setup.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The slice is already initialized; call <see cref="Shutdown"/> first.
+        /// </exception>
+        public MatchTopologyMode TopologyMode
+        {
+            get => _topologyMode;
+            set
+            {
+                if (_isInitialized)
+                {
+                    throw new InvalidOperationException(
+                        $"{nameof(TopologyMode)} must be set before {nameof(Initialize)} or " +
+                        $"{nameof(InitializeDedicatedClient)}: dock presentation is configured " +
+                        $"from it. Call {nameof(Shutdown)} first to re-arm the slice.");
+                }
+
+                _topologyMode = value;
+            }
+        }
+
+        /// <summary>
+        /// True only for the exact configuration that provisions starting
+        /// SupplyDocks on the server: <see cref="MatchRosterMode.RtsStartingBase"/>
+        /// combined with <see cref="MatchTopologyMode.Skirmish1v1"/>. Both dock
+        /// visuals and placement blocking are gated on this single predicate;
+        /// the client never infers docks from packet traffic.
+        /// </summary>
+        public bool SupplyDocksEnabled =>
+            _rosterMode == MatchRosterMode.RtsStartingBase &&
+            _topologyMode == MatchTopologyMode.Skirmish1v1;
 
         /// <summary>Remote session in <see cref="SliceNetworkMode.DedicatedClient"/>, otherwise null.</summary>
         public RemoteSliceSession RemoteSession => _remoteSession;
@@ -715,6 +761,12 @@ namespace GlobalFront.Client.Presentation
 
         /// <summary>Unified owner private-state source (remote bridge or local server).</summary>
         public PlayerStateSource PlayerState => _playerState;
+
+        /// <summary>Authoritative supply-dock depletion source (local or remote).</summary>
+        public SupplyDockStateSource DockState => _dockState;
+
+        /// <summary>Number of procedural starting-dock visuals built (0 outside RTS visuals).</summary>
+        public int SupplyDockVisualCount => _dockMaterials?.Length ?? 0;
 
         /// <summary>Unified owned-building status source shared by menu and controller.</summary>
         public OwnedBuildingStateSource BuildingStates => _buildingStates;
@@ -1092,6 +1144,8 @@ namespace GlobalFront.Client.Presentation
                 _playerState.RefreshLocal();
             }
 
+            SyncSupplyDockVisuals();
+
             if (_buildingStates != null)
             {
                 _buildingStates.LocalPlayerId = _localPlayer;
@@ -1364,6 +1418,7 @@ namespace GlobalFront.Client.Presentation
             _bridge = null;
             _playerState = null;
             _buildingStates = null;
+            _dockState = null;
             _receiver = null;
             _world = null;
             _emitter = null;
@@ -1500,14 +1555,18 @@ namespace GlobalFront.Client.Presentation
                 return;
             }
 
-            for (var slot = 0; slot < 4; slot++)
+            var buildVisible = _buildMenu != null && _buildMenu.IsVisible;
+            var productionVisible = _productionMenu != null && _productionMenu.IsVisible;
+            for (var slot = 0; slot < 6; slot++)
             {
                 var pressed = slot switch
                 {
                     0 => keyboard.digit1Key.wasPressedThisFrame,
                     1 => keyboard.digit2Key.wasPressedThisFrame,
                     2 => keyboard.digit3Key.wasPressedThisFrame,
-                    _ => keyboard.digit4Key.wasPressedThisFrame,
+                    3 => keyboard.digit4Key.wasPressedThisFrame,
+                    4 => keyboard.digit5Key.wasPressedThisFrame,
+                    _ => keyboard.digit6Key.wasPressedThisFrame,
                 };
 
                 if (!pressed)
@@ -1515,12 +1574,14 @@ namespace GlobalFront.Client.Presentation
                     continue;
                 }
 
-                if (_buildMenu != null && _buildMenu.IsVisible)
+                if (buildVisible)
                 {
+                    // Build menu pages hold six slots (1-6), current page.
                     _buildMenu.TryStartPlacementBySlot(slot);
                 }
-                else if (_productionMenu != null && _productionMenu.IsVisible)
+                else if (productionVisible && slot < 4)
                 {
+                    // Production pages hold four slots (1-4), current page.
                     _productionMenu.TryOrderUnitBySlot(slot);
                 }
             }
@@ -1876,6 +1937,19 @@ namespace GlobalFront.Client.Presentation
             _buildingStates = new OwnedBuildingStateSource(
                 _playerState, _world, _blueprints, _localPlayer);
             _selection.BuildingStates = _buildingStates;
+
+            // Audit subpackage 3B-2: authoritative dock depletion source.
+            // Local loopback reads the server directly; a remote client reads
+            // the validated public broadcast.
+            _dockState = new SupplyDockStateSource();
+            if (_host != null)
+            {
+                _dockState.ConfigureLocal(_host.Server);
+            }
+            else
+            {
+                _dockState.ConfigureRemote(_bridge);
+            }
         }
 
         /// <summary>
@@ -2045,6 +2119,13 @@ namespace GlobalFront.Client.Presentation
         /// </summary>
         private void StartRtsStartingBaseMatch()
         {
+            if (_topologyMode != MatchTopologyMode.Skirmish1v1)
+            {
+                throw new InvalidOperationException(
+                    "the local RTS slice supports only the 1v1 skirmish topology; " +
+                    "use a dedicated client for Team2v2.");
+            }
+
             var owners = new[] { _localPlayer, _enemyPlayer };
             var config = DedicatedServerRunner.BuildRtsStartingRoster(
                 owners,
@@ -2305,6 +2386,15 @@ namespace GlobalFront.Client.Presentation
         {
             _placementController = new BuildingPlacementController(
                 _world, _blueprints, _inputManager, _pointerBlocker, _selection, _commandSink);
+            if (SupplyDocksEnabled)
+            {
+                // Same shared descriptors the server provisions (1v1 RTS):
+                // the ghost turns red over a dock and agrees on edge contact.
+                // 2v2 RTS and PrototypeArmies must stay completely free of
+                // dock footprints.
+                _placementController.ConfigureSupplyDocks(
+                    RtsSupplyDockLayout.CreateSpecs());
+            }
 
             var ghostGo = CreateWiredGameObject("Building Placement Ghost");
             _ghostView = ghostGo.AddComponent<BuildingPlacementGhostView>();
@@ -2577,6 +2667,116 @@ namespace GlobalFront.Client.Presentation
             renderer.sharedMaterial = _groundMaterial;
             renderer.shadowCastingMode = ShadowCastingMode.Off;
             renderer.receiveShadows = false;
+
+            if (SupplyDocksEnabled)
+            {
+                BuildSupplyDockVisuals(root.transform);
+            }
+        }
+
+        private static readonly Color SupplyDockUnknownColor = new Color(0.52f, 0.48f, 0.34f, 1f);
+        private static readonly Color SupplyDockActiveColor = new Color(0.92f, 0.74f, 0.18f, 1f);
+        private static readonly Color SupplyDockDepletedColor = new Color(0.32f, 0.31f, 0.29f, 1f);
+
+        /// <summary>
+        /// Audit subpackage 3B-2: procedural starting-dock visual (golden
+        /// platform with a container stack), distinct from building/unit
+        /// cubes and outside the UnitViewPool. Uses the shared descriptors so
+        /// the visual footprint matches the server placement exactly.
+        /// </summary>
+        private void BuildSupplyDockVisuals(Transform parent)
+        {
+            var count = RtsSupplyDockLayout.MaxDocks;
+            _dockPlatformMesh = CreateBoxMesh("Supply Dock Platform", 2.4f, 0.35f, 2.4f);
+            _dockContainerMesh = CreateBoxMesh("Supply Dock Container", 0.7f, 0.55f, 0.7f);
+            _dockMaterials = new Material[count];
+            _dockVisualStates = new sbyte[count];
+            for (var index = 0; index < count; index++)
+            {
+                _dockVisualStates[index] = -1;
+                var spec = RtsSupplyDockLayout.GetDock(index);
+                var material = CreateContentMaterial(
+                    $"Supply Dock {index}", SupplyDockUnknownColor);
+                _dockMaterials[index] = material;
+
+                var dock = new GameObject($"Supply Dock {index}");
+                dock.transform.SetParent(parent, false);
+                dock.transform.position = new Vector3(
+                    spec.Position.X / 1000f,
+                    UnitPickMath.GroundHeightMetres,
+                    spec.Position.Z / 1000f);
+
+                var platform = new GameObject("Platform");
+                platform.transform.SetParent(dock.transform, false);
+                var platformFilter = platform.AddComponent<MeshFilter>();
+                platformFilter.sharedMesh = _dockPlatformMesh;
+                var platformRenderer = platform.AddComponent<MeshRenderer>();
+                platformRenderer.sharedMaterial = material;
+                platformRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                platformRenderer.receiveShadows = false;
+
+                var offsets = new[]
+                {
+                    new Vector3(-0.65f, 0.35f, -0.55f),
+                    new Vector3(0.05f, 0.35f, -0.55f),
+                    new Vector3(-0.3f, 0.9f, -0.55f),
+                };
+                for (var stack = 0; stack < offsets.Length; stack++)
+                {
+                    var container = new GameObject($"Container {stack}");
+                    container.transform.SetParent(dock.transform, false);
+                    container.transform.localPosition = offsets[stack];
+                    var filter = container.AddComponent<MeshFilter>();
+                    filter.sharedMesh = _dockContainerMesh;
+                    var containerRenderer = container.AddComponent<MeshRenderer>();
+                    containerRenderer.sharedMaterial = material;
+                    containerRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                    containerRenderer.receiveShadows = false;
+                }
+            }
+        }
+
+        private void SyncSupplyDockVisuals()
+        {
+            if (_dockMaterials == null || _dockVisualStates == null || _dockState == null)
+            {
+                return;
+            }
+
+            for (var index = 0; index < _dockMaterials.Length; index++)
+            {
+                sbyte state = -1;
+                if (_dockState.TryGetDepleted(index, out var depleted))
+                {
+                    state = depleted ? (sbyte)1 : (sbyte)0;
+                }
+
+                if (_dockVisualStates[index] == state)
+                {
+                    continue;
+                }
+
+                _dockVisualStates[index] = state;
+                var material = _dockMaterials[index];
+                if (material != null)
+                {
+                    material.color = state < 0
+                        ? SupplyDockUnknownColor
+                        : (state == 1 ? SupplyDockDepletedColor : SupplyDockActiveColor);
+                }
+            }
+        }
+
+        /// <summary>Current visual colour of fixed dock <paramref name="index"/> (tests).</summary>
+        public Color GetSupplyDockVisualColor(int index)
+        {
+            if (_dockMaterials == null || index < 0 || index >= _dockMaterials.Length ||
+                _dockMaterials[index] == null)
+            {
+                return default;
+            }
+
+            return _dockMaterials[index].color;
         }
 
         /// <summary>
@@ -2766,6 +2966,22 @@ namespace GlobalFront.Client.Presentation
 
                 _unitMaterials = null;
             }
+
+            if (_dockMaterials != null)
+            {
+                for (var index = 0; index < _dockMaterials.Length; index++)
+                {
+                    DestroyContentObject(_dockMaterials[index]);
+                }
+
+                _dockMaterials = null;
+            }
+
+            _dockVisualStates = null;
+            DestroyContentObject(_dockPlatformMesh);
+            _dockPlatformMesh = null;
+            DestroyContentObject(_dockContainerMesh);
+            _dockContainerMesh = null;
 
             DestroyContentObject(_groundMaterial);
             _groundMaterial = null;

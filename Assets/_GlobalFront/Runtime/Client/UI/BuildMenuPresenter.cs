@@ -31,19 +31,49 @@ namespace GlobalFront.Client.UI
     [DisallowMultipleComponent]
     public sealed class BuildMenuPresenter : MonoBehaviour
     {
-        /// <summary>Buttons the row can show. The largest faction roster is nine
-        /// buildable rows; the six the ТЗ's slice names fit, the rest wait for the
-        /// build-menu revision that adds scrolling.</summary>
+        /// <summary>Building buttons one page can show; further entries are
+        /// reached through the &lt; / &gt; page controls (audit finding 10).</summary>
         public const int MaxButtons = 6;
+
+        public const int MaxPages = 16;
 
         public const float PanelLeftPixels = 16f;
         public const float PanelBottomPixels = 312f;
-        public const float PanelWidthPixels = 288f;
+        public const float PanelWidthPixels = 372f;
         public const float PanelHeightPixels = 44f;
         public const float ButtonWidthPixels = 44f;
         public const float ButtonHeightPixels = 36f;
         public const float ButtonPitchPixels = 48f;
+        public const float PageButtonWidthPixels = 24f;
         public const int ButtonFontSize = 9;
+
+        private static readonly string[] PageIndicatorLabels = CreatePageIndicatorLabels();
+
+        private static string[] CreatePageIndicatorLabels()
+        {
+            var stride = MaxPages + 1;
+            var labels = new string[stride * stride];
+            for (var pages = 1; pages <= MaxPages; pages++)
+            {
+                for (var page = 0; page < pages; page++)
+                {
+                    labels[page * stride + pages] = (page + 1) + "/" + pages;
+                }
+            }
+
+            return labels;
+        }
+
+        private static string PageIndicatorLabel(int page, int pages)
+        {
+            var stride = MaxPages + 1;
+            if (page < 0 || pages < 1 || pages > MaxPages)
+            {
+                return PageIndicatorLabels[1];
+            }
+
+            return PageIndicatorLabels[page * stride + pages];
+        }
 
         /// <summary>One step above the resource HUD canvas (6.1-A), two above the selection canvas.</summary>
         public const int BuildMenuCanvasSortingOrder = PermanentHudPresenter.SelectionCanvasSortingOrder + 2;
@@ -58,6 +88,11 @@ namespace GlobalFront.Client.UI
         private readonly Button[] _slotButtons = new Button[MaxButtons];
         private readonly Text[] _slotLabels = new Text[MaxButtons];
         private readonly bool[] _slotEnabled = new bool[MaxButtons];
+        private readonly int[] _slotEntryIndex = new int[MaxButtons];
+        private readonly Text[] _entryLabelViews = new Text[64];
+        private readonly Text[] _pageIndicatorViews = new Text[MaxPages];
+        private Button _previousPageButton;
+        private Button _nextPageButton;
 
         private IBlueprintCatalog _catalog;
         private BuildingPlacementController _controller;
@@ -66,9 +101,17 @@ namespace GlobalFront.Client.UI
 
         private readonly ushort[] _idBuffer = new ushort[512];
         private readonly BlueprintDefinition[] _entries = new BlueprintDefinition[64];
+        private readonly string[] _entryLabels = new string[64];
         private int _entryCount;
+        private int _currentPage;
+        private int _pageCount = 1;
+        private int _shownPage = -1;
+        private int _shownPageCount = -1;
+        private int _lastCredits;
 
         private EntityId _activeBuilder;
+        private EntityId _lastSyncedBuilder;
+        private bool _hasLastSyncedBuilder;
         private byte _shownFaction;
         private bool _hasShownFaction;
         private int _shownSlotCount = -1;
@@ -80,20 +123,96 @@ namespace GlobalFront.Client.UI
         /// <summary>True while the row is on screen.</summary>
         public bool IsVisible => _visible;
 
-        /// <summary>How many buttons the current faction's menu filled.</summary>
-        public int EntryCount => _entryCount;
+        /// <summary>How many building buttons the current page filled (0..MaxButtons).</summary>
+        public int EntryCount => VisibleSlotCount;
 
-        /// <summary>One slot's button, for tests that click it.</summary>
+        /// <summary>All buildable entries of the current faction across pages.</summary>
+        public int TotalEntryCount => _entryCount;
+
+        /// <summary>Zero-based current page index.</summary>
+        public int CurrentPage => _currentPage;
+
+        /// <summary>Total pages for the current faction (at least one).</summary>
+        public int PageCount => _pageCount;
+
+        /// <summary>Number of active slots on the current page.</summary>
+        public int VisibleSlotCount
+        {
+            get
+            {
+                var remaining = _entryCount - _currentPage * MaxButtons;
+                return remaining < 0 ? 0 : (remaining > MaxButtons ? MaxButtons : remaining);
+            }
+        }
+
+        /// <summary>One visible slot's button, for tests that click it.</summary>
         public Button GetSlotButton(int index) =>
             (uint)index < (uint)_slotButtons.Length ? _slotButtons[index] : null;
 
-        /// <summary>One slot's label, for tests that read name and cost.</summary>
-        public Text GetSlotLabel(int index) =>
-            (uint)index < (uint)_slotLabels.Length ? _slotLabels[index] : null;
+        /// <summary>One visible slot's label, for tests that read name and cost.</summary>
+        public Text GetSlotLabel(int index)
+        {
+            if ((uint)index >= (uint)MaxButtons)
+            {
+                return null;
+            }
 
-        /// <summary>The blueprint behind one slot, for tests.</summary>
+            var entryIndex = _slotEntryIndex[index];
+            if ((uint)entryIndex < (uint)_entryLabelViews.Length &&
+                _entryLabelViews[entryIndex] != null)
+            {
+                return _entryLabelViews[entryIndex];
+            }
+
+            return _slotLabels[index];
+        }
+
+        /// <summary>The blueprint behind one absolute entry index (all pages).</summary>
         public BlueprintDefinition GetEntry(int index) =>
             (uint)index < (uint)_entryCount ? _entries[index] : default;
+
+        /// <summary>The blueprint shown in one visible slot of the current page.</summary>
+        public BlueprintDefinition GetVisibleEntry(int slot)
+        {
+            if ((uint)slot >= (uint)MaxButtons || slot >= VisibleSlotCount)
+            {
+                return default;
+            }
+
+            return _entries[_currentPage * MaxButtons + slot];
+        }
+
+        /// <summary>The cached label string behind one absolute entry index.</summary>
+        public string GetEntryLabel(int index) =>
+            (uint)index < (uint)_entryCount ? _entryLabels[index] : null;
+
+        /// <summary>Previous-page control, for tests that click it.</summary>
+        public Button PreviousPageButton => _previousPageButton;
+
+        /// <summary>Next-page control, for tests that click it.</summary>
+        public Button NextPageButton => _nextPageButton;
+
+        /// <summary>Page indicator ("page/pages"), for tests.</summary>
+        public Text PageIndicator
+        {
+            get
+            {
+                if (_pageIndicatorViews[_currentPage] != null)
+                {
+                    return _pageIndicatorViews[_currentPage];
+                }
+
+                for (var page = 0; page < _pageIndicatorViews.Length; page++)
+                {
+                    if (_pageIndicatorViews[page] != null)
+                    {
+                        return _pageIndicatorViews[page];
+                    }
+                }
+
+                return null;
+            }
+        }
 
         /// <summary>Creates the canvas, the row panel and the button slots, once.
         /// Idempotent, like every Build in this layer.</summary>
@@ -184,7 +303,23 @@ namespace GlobalFront.Client.UI
                 _slotButtons[slot] = button;
                 _slotLabels[slot] = label;
                 _slotEnabled[slot] = false;
+                _slotEntryIndex[slot] = -1;
+                label.gameObject.SetActive(false);
             }
+
+            // Audit finding 10: page controls beside the row, children of the
+            // registered panel rect so their clicks never reach the terrain.
+            _previousPageButton = CreatePageButton(
+                _panelRect, "PreviousPageButton", "<", 290f, OnPreviousPageClicked);
+            _previousPageButton.gameObject.SetActive(false);
+            var indicator = CreatePageText(
+                _panelRect, "PageIndicator0", new Rect(316f, 8f, 28f, 28f));
+            indicator.alignment = TextAnchor.MiddleCenter;
+            indicator.text = PageIndicatorLabel(0, 1);
+            _pageIndicatorViews[0] = indicator;
+            _nextPageButton = CreatePageButton(
+                _panelRect, "NextPageButton", ">", 346f, OnNextPageClicked);
+            _nextPageButton.gameObject.SetActive(false);
 
             _panelObject.SetActive(false);
             _visible = false;
@@ -200,6 +335,15 @@ namespace GlobalFront.Client.UI
             _controller = controller;
             _hasShownFaction = false;
             _entryCount = 0;
+            _currentPage = 0;
+            _pageCount = 1;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            _hasLastSyncedBuilder = false;
+            for (var slot = 0; slot < MaxButtons; slot++)
+            {
+                _slotEntryIndex[slot] = -1;
+            }
         }
 
         /// <summary>
@@ -226,13 +370,49 @@ namespace GlobalFront.Client.UI
         /// </summary>
         public bool TryStartPlacementBySlot(int slot)
         {
-            if (_controller == null || (uint)slot >= (uint)_entryCount)
+            if (!TryResolveAvailableSlot(slot, out var entryIndex))
             {
                 return false;
             }
 
-            return _controller.StartPlacement(_activeBuilder, _entries[slot].Id, _entries[slot]);
+            return _controller.StartPlacement(
+                _activeBuilder, _entries[entryIndex].Id, _entries[entryIndex]);
         }
+
+        /// <summary>
+        /// Review follow-up 3B-2 P2: one availability gate shared by button
+        /// state, mouse clicks and hot keys. Hidden/empty slots and insufficient
+        /// credits fail closed before placement mode can start.
+        /// </summary>
+        private bool TryResolveAvailableSlot(int slot, out int entryIndex)
+        {
+            entryIndex = -1;
+            if (!_visible || _controller == null || (uint)slot >= (uint)MaxButtons ||
+                slot >= VisibleSlotCount)
+            {
+                return false;
+            }
+
+            entryIndex = _currentPage * MaxButtons + slot;
+            return _lastCredits >= _entries[entryIndex].Cost;
+        }
+
+        /// <summary>Switches to another page of the current builder's menu.</summary>
+        public bool TryChangePage(int page)
+        {
+            if (page < 0 || page >= _pageCount || page == _currentPage)
+            {
+                return false;
+            }
+
+            _currentPage = page;
+            ApplyPage();
+            return true;
+        }
+
+        public bool PreviousPage() => TryChangePage(_currentPage - 1);
+
+        public bool NextPage() => TryChangePage(_currentPage + 1);
 
         /// <summary>
         /// One presentation frame of the menu: shows the row while exactly one
@@ -245,6 +425,16 @@ namespace GlobalFront.Client.UI
             if (_canvas == null)
             {
                 return;
+            }
+
+            // Audit finding 10: a different builder EntityId resets the page
+            // (even between two identical BlueprintIds); ordinary credit
+            // updates for the same builder keep the current page.
+            if (!_hasLastSyncedBuilder || builder != _lastSyncedBuilder)
+            {
+                _hasLastSyncedBuilder = true;
+                _lastSyncedBuilder = builder;
+                _currentPage = 0;
             }
 
             var visible = builderSelected && _controller != null && !_controller.IsPlacing;
@@ -265,29 +455,11 @@ namespace GlobalFront.Client.UI
             if (!_hasShownFaction || _shownFaction != faction || _activeBuilder != builder)
             {
                 RefreshEntries(faction, builder);
+                _currentPage = 0;
             }
 
-            var slotCount = Math.Min(_entryCount, MaxButtons);
-            if (slotCount != _shownSlotCount)
-            {
-                _shownSlotCount = slotCount;
-                for (var slot = 0; slot < MaxButtons; slot++)
-                {
-                    _slotButtons[slot].gameObject.SetActive(slot < slotCount);
-                }
-            }
-
-            for (var slot = 0; slot < slotCount; slot++)
-            {
-                var affordable = credits >= _entries[slot].Cost;
-                if (_slotEnabled[slot] == affordable)
-                {
-                    continue;
-                }
-
-                _slotEnabled[slot] = affordable;
-                _slotButtons[slot].interactable = affordable;
-            }
+            _lastCredits = credits;
+            ApplyPage();
         }
 
         /// <summary>Drops the canvas and every button with it.</summary>
@@ -295,16 +467,40 @@ namespace GlobalFront.Client.UI
         {
             ReleaseBlockingRect();
 
+            for (var index = 0; index < _entryLabels.Length; index++)
+            {
+                _entryLabels[index] = null;
+                _entryLabelViews[index] = null;
+            }
+
             _panelRect = null;
             _panelObject = null;
             for (var slot = 0; slot < MaxButtons; slot++)
             {
                 _slotButtons[slot] = null;
                 _slotLabels[slot] = null;
+                _slotEntryIndex[slot] = -1;
             }
 
+            for (var index = 0; index < _entryLabelViews.Length; index++)
+            {
+                _entryLabelViews[index] = null;
+            }
+
+            for (var page = 0; page < _pageIndicatorViews.Length; page++)
+            {
+                _pageIndicatorViews[page] = null;
+            }
+
+            _previousPageButton = null;
+            _nextPageButton = null;
             _canvas = null;
             _entryCount = 0;
+            _currentPage = 0;
+            _pageCount = 1;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            _hasLastSyncedBuilder = false;
             _visible = false;
             _shownSlotCount = -1;
             _hasShownFaction = false;
@@ -324,13 +520,22 @@ namespace GlobalFront.Client.UI
 
         private void OnSlotClicked(int slot)
         {
-            if (!_visible || _controller == null ||
-                (uint)slot >= (uint)_entryCount)
+            if (!_visible)
             {
                 return;
             }
 
-            _controller.StartPlacement(_activeBuilder, _entries[slot].Id, _entries[slot]);
+            TryStartPlacementBySlot(slot);
+        }
+
+        private void OnPreviousPageClicked()
+        {
+            PreviousPage();
+        }
+
+        private void OnNextPageClicked()
+        {
+            NextPage();
         }
 
         /// <summary>
@@ -380,15 +585,251 @@ namespace GlobalFront.Client.UI
                 _entries[hole + 1] = entry;
             }
 
-            var slotCount = Math.Min(_entryCount, MaxButtons);
-            for (var slot = 0; slot < slotCount; slot++)
+            for (var index = 0; index < _entryCount; index++)
             {
-                var definition = _entries[slot];
-                _slotLabels[slot].text =
+                var definition = _entries[index];
+                // Cached once per faction/builder change; page switches only
+                // assign these prebuilt strings (zero-GC after warm-up).
+                _entryLabels[index] =
                     BuildingPlacementText.DisplayNameFor(definition) +
                     "\n$" + definition.Cost.ToString();
-                _slotEnabled[slot] = false;
             }
+
+            _pageCount = _entryCount <= 0
+                ? 1
+                : (_entryCount + MaxButtons - 1) / MaxButtons;
+            if (_pageCount > MaxPages)
+            {
+                _pageCount = MaxPages;
+            }
+
+            // Per-entry labels and per-page indicator views are created once
+            // here. Page switches only toggle active states — zero GC after
+            // warm-up (no Text.text / Selectable.interactable writes).
+            for (var index = 0; index < _entryCount; index++)
+            {
+                EnsureEntryLabelView(index);
+                _entryLabelViews[index].gameObject.SetActive(false);
+            }
+
+            for (var page = 0; page < _pageCount; page++)
+            {
+                EnsurePageIndicatorView(page, _pageCount);
+                _pageIndicatorViews[page].gameObject.SetActive(false);
+            }
+
+            for (var page = _pageCount; page < MaxPages; page++)
+            {
+                if (_pageIndicatorViews[page] != null)
+                {
+                    _pageIndicatorViews[page].gameObject.SetActive(false);
+                }
+            }
+
+            var multiplePages = _pageCount > 1;
+            if (_previousPageButton != null)
+            {
+                _previousPageButton.gameObject.SetActive(multiplePages);
+                _previousPageButton.interactable = multiplePages;
+            }
+
+            if (_nextPageButton != null)
+            {
+                _nextPageButton.gameObject.SetActive(multiplePages);
+                _nextPageButton.interactable = multiplePages;
+            }
+
+            _currentPage = 0;
+            _shownPage = -1;
+            _shownPageCount = -1;
+            _shownSlotCount = -1;
+            for (var slot = 0; slot < MaxButtons; slot++)
+            {
+                var oldEntry = _slotEntryIndex[slot];
+                if ((uint)oldEntry < (uint)_entryLabelViews.Length &&
+                    _entryLabelViews[oldEntry] != null)
+                {
+                    _entryLabelViews[oldEntry].gameObject.SetActive(false);
+                }
+
+                _slotEntryIndex[slot] = -1;
+                _slotEnabled[slot] = false;
+                _slotButtons[slot].interactable = false;
+            }
+        }
+
+        private void ApplyPage()
+        {
+            var visible = VisibleSlotCount;
+            var baseIndex = _currentPage * MaxButtons;
+            for (var slot = 0; slot < MaxButtons; slot++)
+            {
+                var entryIndex = slot < visible ? baseIndex + slot : -1;
+                if (_slotEntryIndex[slot] != entryIndex)
+                {
+                    var oldEntry = _slotEntryIndex[slot];
+                    if ((uint)oldEntry < (uint)_entryLabelViews.Length &&
+                        _entryLabelViews[oldEntry] != null)
+                    {
+                        _entryLabelViews[oldEntry].gameObject.SetActive(false);
+                    }
+
+                    _slotEntryIndex[slot] = entryIndex;
+                    if (entryIndex >= 0)
+                    {
+                        _slotButtons[slot].gameObject.SetActive(true);
+                        if (_entryLabelViews[entryIndex] != null)
+                        {
+                            _entryLabelViews[entryIndex].gameObject.SetActive(true);
+                        }
+                    }
+                    else
+                    {
+                        _slotButtons[slot].gameObject.SetActive(false);
+                    }
+                }
+
+                if (entryIndex < 0)
+                {
+                    if (_slotButtons[slot].gameObject.activeSelf)
+                    {
+                        _slotButtons[slot].gameObject.SetActive(false);
+                    }
+
+                    continue;
+                }
+
+                var enabled = _lastCredits >= _entries[entryIndex].Cost;
+                if (_slotEnabled[slot] != enabled)
+                {
+                    _slotEnabled[slot] = enabled;
+                    _slotButtons[slot].interactable = enabled;
+                }
+            }
+
+            if (_shownPage != _currentPage || _shownPageCount != _pageCount)
+            {
+                if (_shownPage >= 0 && _shownPage < MaxPages &&
+                    _pageIndicatorViews[_shownPage] != null)
+                {
+                    _pageIndicatorViews[_shownPage].gameObject.SetActive(false);
+                }
+
+                _shownPage = _currentPage;
+                _shownPageCount = _pageCount;
+                if (_currentPage >= 0 && _currentPage < MaxPages &&
+                    _pageIndicatorViews[_currentPage] != null)
+                {
+                    _pageIndicatorViews[_currentPage].gameObject.SetActive(true);
+                }
+            }
+
+            _shownSlotCount = visible;
+        }
+
+        private void EnsureEntryLabelView(int entryIndex)
+        {
+            if (_entryLabelViews[entryIndex] == null)
+            {
+                var slot = entryIndex % MaxButtons;
+                var view = CreatePageText(
+                    _panelRect, "EntryLabel" + entryIndex,
+                    new Rect(
+                        4f + slot * ButtonPitchPixels, 4f,
+                        ButtonWidthPixels, ButtonHeightPixels));
+                view.text = _entryLabels[entryIndex];
+                HudButtonLabelFit.Apply(view, _entryLabels[entryIndex], ButtonFontSize);
+                view.gameObject.SetActive(false);
+                _entryLabelViews[entryIndex] = view;
+                return;
+            }
+
+            var existing = _entryLabelViews[entryIndex];
+            if (!string.Equals(existing.text, _entryLabels[entryIndex]))
+            {
+                existing.text = _entryLabels[entryIndex];
+                HudButtonLabelFit.Apply(existing, _entryLabels[entryIndex], ButtonFontSize);
+            }
+        }
+
+        private void EnsurePageIndicatorView(int page, int pages)
+        {
+            if (_pageIndicatorViews[page] == null)
+            {
+                var view = CreatePageText(
+                    _panelRect, "PageIndicator" + page,
+                    new Rect(316f, 8f, 28f, 28f));
+                view.alignment = TextAnchor.MiddleCenter;
+                view.text = PageIndicatorLabel(page, pages);
+                view.gameObject.SetActive(false);
+                _pageIndicatorViews[page] = view;
+                return;
+            }
+
+            var existing = _pageIndicatorViews[page];
+            var label = PageIndicatorLabel(page, pages);
+            if (!string.Equals(existing.text, label))
+            {
+                existing.text = label;
+            }
+        }
+
+        private Button CreatePageButton(
+            Transform parent, string name, string label, float left, Action onClick)
+        {
+            var buttonObject = new GameObject(name, typeof(RectTransform));
+            buttonObject.transform.SetParent(parent, false);
+            buttonObject.layer = parent.gameObject.layer;
+            var image = buttonObject.AddComponent<Image>();
+            image.color = ButtonColor;
+            image.raycastTarget = true;
+
+            var button = buttonObject.AddComponent<Button>();
+            button.targetGraphic = image;
+            button.onClick.AddListener(() => onClick());
+            button.interactable = false;
+
+            var rect = buttonObject.transform as RectTransform;
+            rect.anchorMin = new Vector2(0f, 0f);
+            rect.anchorMax = new Vector2(0f, 0f);
+            rect.pivot = new Vector2(0f, 0f);
+            rect.anchoredPosition = new Vector2(left, 4f);
+            rect.sizeDelta = new Vector2(PageButtonWidthPixels, ButtonHeightPixels);
+            rect.localScale = Vector3.one;
+
+            var text = CreatePageText(buttonObject.transform, "Label", new Rect(0f, 0f, 0f, 0f));
+            text.fontSize = 12;
+            text.alignment = TextAnchor.MiddleCenter;
+            text.text = label;
+            var labelRect = text.rectTransform;
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = Vector2.one;
+            labelRect.pivot = new Vector2(0.5f, 0.5f);
+            labelRect.offsetMin = Vector2.zero;
+            labelRect.offsetMax = Vector2.zero;
+            return button;
+        }
+
+        private Text CreatePageText(Transform parent, string name, Rect frame)
+        {
+            var textObject = new GameObject(name, typeof(RectTransform));
+            textObject.transform.SetParent(parent, false);
+            textObject.layer = parent.gameObject.layer;
+            var text = textObject.AddComponent<Text>();
+            text.fontSize = ButtonFontSize;
+            text.color = Color.white;
+            text.alignment = TextAnchor.MiddleCenter;
+            text.font = PermanentHudPresenter.ResolveFont(null);
+            text.text = string.Empty;
+            text.raycastTarget = false;
+            var rect = textObject.transform as RectTransform;
+            rect.anchorMin = new Vector2(0f, 0f);
+            rect.anchorMax = new Vector2(0f, 0f);
+            rect.pivot = new Vector2(0f, 0f);
+            rect.anchoredPosition = new Vector2(frame.x, frame.y);
+            rect.sizeDelta = new Vector2(frame.width, frame.height);
+            rect.localScale = Vector3.one;
+            return text;
         }
 
         private static long EntryKey(in BlueprintDefinition definition) =>
@@ -463,15 +904,21 @@ namespace GlobalFront.Client.UI
                 case 214: return "War Factory";
                 case 215: return "Internet Center";
                 case 216: return "Airfield";
-                case 219: return "Nuclear Missile";
+                case 217: return "Bunker";
+                case 218: return "Propaganda Tower";
+                case 223: return "Gatling Cannon";
+                case 226: return "Nuclear Missile";
 
                 // GLA (300..399)
-                case 310: return "Palace";
+                case 310: return "Command Center";
                 case 311: return "Supply Depot";
                 case 312: return "Barracks";
                 case 313: return "Arms Dealer";
-                case 314: return "Tunnel Network";
-                case 315: return "Stinger Site";
+                case 314: return "Palace";
+                case 315: return "Tunnel Entrance";
+                case 316: return "Stinger Site";
+                case 317: return "Demo Trap";
+                case 318: return "Scud Storm";
                 case 358: return "Black Market";
 
                 // Russia (400..499)
@@ -484,6 +931,9 @@ namespace GlobalFront.Client.UI
                 case 416: return "Airfield";
                 case 417: return "Radar Station";
                 case 418: return "Industrial Plant";
+                case 419: return "Bastion";
+                case 421: return "Perimeter";
+                case 423: return "Pantsir Battery";
 
                 // NATO (500..599)
                 case 510: return "Coalition HQ";
@@ -491,8 +941,13 @@ namespace GlobalFront.Client.UI
                 case 512: return "Logistics Hub";
                 case 513: return "Barracks";
                 case 514: return "War Factory";
-                case 515: return "Logistics Hub";
+                case 515: return "Coalition Logistics Hub";
                 case 516: return "Air Base";
+                case 517: return "Satellite Uplink";
+                case 518: return "Sensor Array";
+                case 519: return "Gun Turret";
+                case 521: return "Kinetic Strike";
+                case 523: return "NASAMS Battery";
 
                 default:
                     return CategoryName(definition.Category);

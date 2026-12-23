@@ -142,7 +142,7 @@ namespace GlobalFront.Client.Presentation
                 var isBuilding = blueprint < _positiveFootprintByBlueprint.Length &&
                     _positiveFootprintByBlueprint[blueprint];
                 var isProduction =
-                    FactionRosterCompletenessValidator.IsFactoryOrBarracksBlueprint(blueprint);
+                    FactionRosterCompletenessValidator.IsProductionBuildingBlueprint(blueprint);
 
                 if (!ownLive || !isBuilding)
                 {

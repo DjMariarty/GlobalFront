@@ -147,7 +147,7 @@ namespace GlobalFront.Server.Transport
             // envelope — server→client only, but both endpoints must decode
             // its header so the receiving side can route and the sending side
             // can reject it explicitly. Anything beyond it stays unknown.
-            if (type == TransportMessageType.None || type > TransportMessageType.PlayerStateSync)
+            if (type == TransportMessageType.None || type > TransportMessageType.SupplyDockState)
             {
                 return MessageError.UnknownMessageType;
             }

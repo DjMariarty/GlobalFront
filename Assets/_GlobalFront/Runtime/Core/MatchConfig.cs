@@ -1,5 +1,6 @@
 using System;
 using GlobalFront.Core.Combat;
+using GlobalFront.Core.Economy;
 using GlobalFront.Core.Movement;
 
 namespace GlobalFront.Core.Model
@@ -103,6 +104,15 @@ namespace GlobalFront.Core.Model
         }
 
         public MatchConfig(CombatStats unitStats, UnitSpawnSpec[] units, int startingCredits)
+            : this(unitStats, units, startingCredits, Array.Empty<SupplyDockSpec>())
+        {
+        }
+
+        public MatchConfig(
+            CombatStats unitStats,
+            UnitSpawnSpec[] units,
+            int startingCredits,
+            SupplyDockSpec[] supplyDocks)
         {
             if (!unitStats.IsValid)
             {
@@ -117,6 +127,42 @@ namespace GlobalFront.Core.Model
             UnitStats = unitStats;
             Units = units ?? throw new ArgumentNullException(nameof(units));
             StartingCredits = startingCredits;
+            SupplyDocks = supplyDocks ?? Array.Empty<SupplyDockSpec>();
+            ValidateSupplyDocks(SupplyDocks);
+        }
+
+        private static void ValidateSupplyDocks(SupplyDockSpec[] docks)
+        {
+            if (docks.Length > SupplyDockStateCodec.MaxDocks)
+            {
+                throw new ArgumentOutOfRangeException(nameof(docks));
+            }
+
+            Span<bool> seenIndex = stackalloc bool[SupplyDockStateCodec.MaxDocks];
+            for (var index = 0; index < docks.Length; index++)
+            {
+                var dock = docks[index];
+                if (dock.Index >= SupplyDockStateCodec.MaxDocks ||
+                    seenIndex[dock.Index] ||
+                    dock.EntityId == 0UL ||
+                    !dock.Position.IsWithinSimulationBounds ||
+                    dock.FootprintWidthCells <= 0 ||
+                    dock.FootprintHeightCells <= 0 ||
+                    dock.InitialDollars <= 0)
+                {
+                    throw new ArgumentException("Supply dock descriptors must be valid and unique.", nameof(docks));
+                }
+
+                seenIndex[dock.Index] = true;
+                for (var existing = 0; existing < index; existing++)
+                {
+                    if (docks[existing].EntityId == dock.EntityId)
+                    {
+                        throw new ArgumentException(
+                            "Supply dock entity ids must be unique.", nameof(docks));
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -140,5 +186,13 @@ namespace GlobalFront.Core.Model
         /// zero-credit start.
         /// </summary>
         public int StartingCredits { get; }
+
+        /// <summary>
+        /// Audit subpackage 3B-2: fixed neutral world docks provisioned at
+        /// match initialization (1v1 skirmish RTS only). Empty for every
+        /// legacy/team roster; docks are not roster units and consume no
+        /// auto-assigned EntityId.
+        /// </summary>
+        public SupplyDockSpec[] SupplyDocks { get; }
     }
 }

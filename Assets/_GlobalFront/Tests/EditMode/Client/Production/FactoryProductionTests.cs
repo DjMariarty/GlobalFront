@@ -379,10 +379,30 @@ namespace GlobalFront.Tests.EditMode.Client.Production
                 hasDigest: false, digest: default);
             Assert.That(_menu.IsVisible, Is.False);
 
-            // A completed HQ is not a production building either.
+            // Audit subpackage 3B-2 (finding 10): a completed HQ is now a
+            // production building — it raises the menu with its own builder.
             _menu.Sync(true, new EntityId(12), new BlueprintId(110), OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
                 hasDigest: false, digest: default);
-            Assert.That(_menu.IsVisible, Is.False);
+            Assert.That(_menu.IsVisible, Is.True);
+            Assert.That(_menu.CurrentMode, Is.EqualTo(ProductionMenuPresenter.MenuMode.Production));
+        }
+
+        [Test]
+        public void ProductionMenu_HidesForCompletedSupportAndDefenseBuildings()
+        {
+            // Non-production completed buildings still stay hidden (the
+            // 3B-2 HQ migration must not widen the production classification).
+            _menu.Sync(true, new EntityId(13), new BlueprintId(112), OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
+                hasDigest: false, digest: default);
+            Assert.That(_menu.IsVisible, Is.False, "supply center is not a production building");
+
+            _menu.Sync(true, new EntityId(14), new BlueprintId(111), OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
+                hasDigest: false, digest: default);
+            Assert.That(_menu.IsVisible, Is.False, "power plant is not a production building");
+
+            _menu.Sync(true, new EntityId(15), new BlueprintId(116), OwnedBuildingStatus.Operational, progressMilli: 0, credits: 10_000,
+                hasDigest: false, digest: default);
+            Assert.That(_menu.IsVisible, Is.False, "defense is not a production building");
         }
 
         [Test]

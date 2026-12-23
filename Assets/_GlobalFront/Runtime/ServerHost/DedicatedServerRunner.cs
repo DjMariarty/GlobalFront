@@ -98,6 +98,12 @@ namespace GlobalFront.DedicatedServer
         /// </summary>
         private PlayerStateSyncEmitter _stateSyncEmitter;
 
+        /// <summary>
+        /// Audit subpackage 3B-2: public depletion flags of the fixed starting
+        /// supply docks (opcode 16). Silent for rosters without docks.
+        /// </summary>
+        private SupplyDockStateSyncEmitter _dockStateSyncEmitter;
+
         private MatchRosterMode _rosterMode = MatchRosterMode.PrototypeArmies;
 
         /// <summary>
@@ -352,6 +358,11 @@ namespace GlobalFront.DedicatedServer
             _stateSyncEmitter = new PlayerStateSyncEmitter(_host.Server, _transportHost);
             _host.TickCompleted += _stateSyncEmitter.OnTickCompleted;
 
+            // Audit subpackage 3B-2: public dock depletion flags (no private
+            // owner data). No-op for rosters without configured docks.
+            _dockStateSyncEmitter = new SupplyDockStateSyncEmitter(_host.Server, _transportHost);
+            _host.TickCompleted += _dockStateSyncEmitter.OnTickCompleted;
+
             // StartServer is idempotent: the port overload above already
             // started LiteNetLib, while an injected carrier starts here.
             _transportHost.StartServer();
@@ -396,6 +407,11 @@ namespace GlobalFront.DedicatedServer
             {
                 _stateSyncEmitter.RetryFailedSends(nowMs);
             }
+
+            if (_host.IsPaused && _dockStateSyncEmitter != null)
+            {
+                _dockStateSyncEmitter.RetryFailedSends(nowMs);
+            }
         }
 
         /// <summary>
@@ -418,6 +434,13 @@ namespace GlobalFront.DedicatedServer
             }
 
             _stateSyncEmitter = null;
+            if (_dockStateSyncEmitter != null && _host != null)
+            {
+                _host.TickCompleted -= _dockStateSyncEmitter.OnTickCompleted;
+                _dockStateSyncEmitter.Dispose();
+            }
+
+            _dockStateSyncEmitter = null;
             _host.SessionTerminated -= OnHostSessionTerminated;
             _transportHost.ClientReadyToResumeReceived -= _host.OnClientReadyToResume;
             _transportHost.SessionAttached -= OnSessionAttached;
@@ -770,7 +793,14 @@ namespace GlobalFront.DedicatedServer
                     builderBlueprint);
             }
 
-            return new MatchConfig(DefaultUnitStats, units, startingCredits);
+            // Audit subpackage 3B-2: symmetric starting supply docks exist
+            // ONLY for the 1v1 RTS skirmish (RtsStartingBase + Skirmish1v1).
+            // Team2v2 and every legacy roster keep their exact composition.
+            var docks = topology == MatchTopologyMode.Skirmish1v1
+                ? GlobalFront.Core.Economy.RtsSupplyDockLayout.CreateSpecs()
+                : Array.Empty<GlobalFront.Core.Economy.SupplyDockSpec>();
+
+            return new MatchConfig(DefaultUnitStats, units, startingCredits, docks);
         }
 
         /// <summary>

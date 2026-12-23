@@ -24,12 +24,13 @@ namespace GlobalFront.Core.Catalog
         ///
         /// Rules: both rows carry a real non-neutral faction; the product's
         /// faction equals the producer's; with a declared player faction both
-        /// also equal it; the producer's canonical role admits exactly one
-        /// mobile category (barracks → Infantry, war factory → Vehicle); a
-        /// zero footprint guards against a stationary row slipping through a
-        /// catalog category error. Every other producer (HQ, Supply,
-        /// Airfield, Defense, Superweapon, unknown ids) produces nothing, and
-        /// Aircraft stay denied until an airfield role exists.
+        /// also equal it; a zero footprint guards against a stationary row
+        /// slipping through a catalog category error. The producer's canonical
+        /// role admits: barracks → Infantry, war factory → Vehicle, HQ →
+        /// strictly its own faction's builder (audit subpackage 3B-2). Every
+        /// other producer (Supply, Airfield, Defense, Superweapon, unknown
+        /// ids) produces nothing, and Aircraft stay denied until an airfield
+        /// role exists.
         /// </summary>
         public static bool CanProduceBlueprint(
             in BlueprintDefinition producer,
@@ -60,6 +61,16 @@ namespace GlobalFront.Core.Catalog
                 product.FootprintHeightCells != 0)
             {
                 return false;
+            }
+
+            if (FactionRosterCompletenessValidator.IsHqBlueprint(producer.Id.Value))
+            {
+                // Audit subpackage 3B-2: an HQ produces strictly its own
+                // faction's builder — no combat infantry/vehicles, no
+                // harvesters, no foreign builders and no structures.
+                return FactionRosterCompletenessValidator.IsBuilderBlueprint(product.Id.Value) &&
+                       product.Id.Value ==
+                       FactionRosterCompletenessValidator.GetBuilderBlueprintId(producer.Faction);
             }
 
             if (FactionRosterCompletenessValidator.IsBarracksBlueprint(producer.Id.Value))

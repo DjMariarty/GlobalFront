@@ -464,6 +464,14 @@ namespace GlobalFront.Tests.EditMode.Client.Placement
             Assert.That(_buildMenu.GetSlotButton(0).interactable, Is.False,
                 "credits below the cost grey the button out");
 
+            // Review follow-up 3B-2 P2: a greyed button must not start
+            // unavailable placement; restoring credits re-enables the click.
+            _buildMenu.GetSlotButton(0).onClick.Invoke();
+            Assert.That(_controller.IsPlacing, Is.False,
+                "insufficient credits must not start placement through the click path");
+
+            _buildMenu.Sync(true, new EntityId(2), blueprint.DeduceFaction(), credits: 10_000);
+            Assert.That(_buildMenu.GetSlotButton(0).interactable, Is.True);
             _buildMenu.GetSlotButton(0).onClick.Invoke();
             Assert.That(_controller.IsPlacing, Is.True);
             Assert.That(_controller.ActiveBlueprint.Value, Is.EqualTo(112));

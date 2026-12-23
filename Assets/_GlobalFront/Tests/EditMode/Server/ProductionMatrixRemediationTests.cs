@@ -42,6 +42,11 @@ namespace GlobalFront.Tests.EditMode.Server
         private static readonly ushort[] BarracksIds = { 113, 213, 312, 413, 513 };
         private static readonly ushort[] FactoryIds = { 114, 214, 313, 414, 514 };
 
+        // Audit subpackage 3B-2: the five faction HQs and their own builders,
+        // hard-coded independently of the catalog role helpers.
+        private static readonly ushort[] HqIds = { 110, 210, 310, 410, 510 };
+        private static readonly ushort[] BuilderIds = { 174, 224, 373, 424, 524 };
+
         private static BlueprintDefinition Def(ushort blueprintId)
         {
             Assert.That(
@@ -62,6 +67,25 @@ namespace GlobalFront.Tests.EditMode.Server
             }
 
             return definitions;
+        }
+
+        private static ushort[] OwnBuildersForFaction(byte faction)
+        {
+            switch (faction)
+            {
+                case FactionId.USA:
+                    return new ushort[] { 174 };
+                case FactionId.China:
+                    return new ushort[] { 224 };
+                case FactionId.GLA:
+                    return new ushort[] { 373 };
+                case FactionId.Russia:
+                    return new ushort[] { 424 };
+                case FactionId.NATO:
+                    return new ushort[] { 524 };
+                default:
+                    return System.Array.Empty<ushort>();
+            }
         }
 
         private static bool Contains(ushort[] set, ushort value)
@@ -115,6 +139,13 @@ namespace GlobalFront.Tests.EditMode.Server
                 return product.Category == BlueprintCategory.Vehicle;
             }
 
+            if (Contains(HqIds, producer.Id.Value))
+            {
+                // Audit subpackage 3B-2: HQ produces strictly its own faction's
+                // builder (zero footprint already enforced above).
+                return Contains(OwnBuildersForFaction(producer.Faction), product.Id.Value);
+            }
+
             return false;
         }
 
@@ -138,6 +169,7 @@ namespace GlobalFront.Tests.EditMode.Server
             var perFaction = new int[FactionId.Count];
             var barracksPairs = new int[FactionId.Count];
             var factoryPairs = new int[FactionId.Count];
+            var hqPairs = new int[FactionId.Count];
 
             for (var p = 0; p < definitions.Length; p++)
             {
@@ -155,9 +187,13 @@ namespace GlobalFront.Tests.EditMode.Server
                         {
                             barracksPairs[definitions[p].Faction]++;
                         }
-                        else
+                        else if (Contains(FactoryIds, definitions[p].Id.Value))
                         {
                             factoryPairs[definitions[p].Faction]++;
+                        }
+                        else
+                        {
+                            hqPairs[definitions[p].Faction]++;
                         }
                     }
 
@@ -194,18 +230,30 @@ namespace GlobalFront.Tests.EditMode.Server
             Assert.That(
                 definitions.Length * definitions.Length * playerFactions.Length,
                 Is.EqualTo(117600), "total (producer, product, playerFaction) combinations");
-            Assert.That(allowed, Is.EqualTo(136), "allowed combinations");
-            Assert.That(denied, Is.EqualTo(117464), "denied combinations");
-            Assert.That(uniqueAllowed, Is.EqualTo(68), "unique allowed (producer, product) pairs");
+            Assert.That(allowed, Is.EqualTo(146), "allowed combinations");
+            Assert.That(denied, Is.EqualTo(117454), "denied combinations");
+            Assert.That(uniqueAllowed, Is.EqualTo(73), "unique allowed (producer, product) pairs");
             Assert.That(allowed, Is.EqualTo(uniqueAllowed * 2),
                 "each unique pair passes for playerFaction None and its own faction only");
 
-            // Per-faction breakdown of the 68 unique allowed pairs.
-            Assert.That(perFaction[FactionId.USA], Is.EqualTo(11), "USA allowed pairs");
-            Assert.That(perFaction[FactionId.China], Is.EqualTo(13), "China allowed pairs");
-            Assert.That(perFaction[FactionId.GLA], Is.EqualTo(16), "GLA allowed pairs");
-            Assert.That(perFaction[FactionId.Russia], Is.EqualTo(15), "Russia allowed pairs");
-            Assert.That(perFaction[FactionId.NATO], Is.EqualTo(13), "NATO allowed pairs");
+            // Per-faction breakdown of the 73 unique allowed pairs.
+            Assert.That(perFaction[FactionId.USA], Is.EqualTo(12), "USA allowed pairs");
+            Assert.That(perFaction[FactionId.China], Is.EqualTo(14), "China allowed pairs");
+            Assert.That(perFaction[FactionId.GLA], Is.EqualTo(17), "GLA allowed pairs");
+            Assert.That(perFaction[FactionId.Russia], Is.EqualTo(16), "Russia allowed pairs");
+            Assert.That(perFaction[FactionId.NATO], Is.EqualTo(14), "NATO allowed pairs");
+
+            // The single new rule per faction is HQ → own builder; HQ pairs
+            // are counted separately from Barracks and War Factory.
+            for (var faction = 1; faction < FactionId.Count; faction++)
+            {
+                Assert.That(hqPairs[faction], Is.EqualTo(1),
+                    $"faction {faction}: exactly one HQ→builder pair");
+                Assert.That(perFaction[faction],
+                    Is.EqualTo(barracksPairs[faction] + factoryPairs[faction] + hqPairs[faction]));
+            }
+
+            Assert.That(BuilderIds.Length, Is.EqualTo(5), "five faction builders");
 
             // Barracks→Infantry / Factory→Vehicle split per faction.
             Assert.That(barracksPairs[FactionId.USA], Is.EqualTo(4), "USA barracks→infantry");
@@ -322,9 +370,10 @@ namespace GlobalFront.Tests.EditMode.Server
         public void TryScheduleProduction_ServerMatrix_AllProductionBuildings_BothFactionModes()
         {
             var definitions = AllDefinitions();
-            var producers = new ushort[BarracksIds.Length + FactoryIds.Length];
+            var producers = new ushort[BarracksIds.Length + FactoryIds.Length + HqIds.Length];
             BarracksIds.CopyTo(producers, 0);
             FactoryIds.CopyTo(producers, BarracksIds.Length);
+            HqIds.CopyTo(producers, BarracksIds.Length + FactoryIds.Length);
 
             // Mode 0: no faction map. Mode 1: player faction == producer faction.
             for (var mode = 0; mode < 2; mode++)
@@ -506,9 +555,10 @@ namespace GlobalFront.Tests.EditMode.Server
         [Test]
         public void ProductionMenu_ShownEntries_PassMatrix_AndAreServerAcceptable()
         {
-            var producers = new ushort[BarracksIds.Length + FactoryIds.Length];
+            var producers = new ushort[BarracksIds.Length + FactoryIds.Length + HqIds.Length];
             BarracksIds.CopyTo(producers, 0);
             FactoryIds.CopyTo(producers, BarracksIds.Length);
+            HqIds.CopyTo(producers, BarracksIds.Length + FactoryIds.Length);
 
             var menuObject = new GameObject("ProductionMenu_MatrixConsistency");
             try
@@ -533,7 +583,7 @@ namespace GlobalFront.Tests.EditMode.Server
                         $"producer {producerId} must show at least one unit");
 
                     var server = CreateServerWithProducer(producerId, factions, out var building);
-                    for (var slot = 0; slot < menu.EntryCount; slot++)
+                    for (var slot = 0; slot < menu.TotalEntryCount; slot++)
                     {
                         var entry = menu.GetEntry(slot);
                         Assert.That(
